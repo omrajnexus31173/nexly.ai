@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   Bot,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Code2,
   Download,
@@ -26,6 +27,7 @@ import {
   LogOut,
   MessageSquare,
   Monitor,
+  MoreHorizontal,
   Paperclip,
   Pin,
   Play,
@@ -130,6 +132,11 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [modal, setModal] = useState<"github" | "deploy" | "checkpoints" | null>(null);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
   const [showPlan, setShowPlan] = useState(false);
+  const [topMenuOpen, setTopMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [footMenuOpen, setFootMenuOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [showEvents, setShowEvents] = useState(false);
   const [navQuery, setNavQuery] = useState("");
   const [fileQuery, setFileQuery] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -140,7 +147,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const abortRef = useRef<AbortController | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const quickPrompts = ["Explain the current architecture", "Switch accent to emerald green", "Add a customer feedback section", "Use a dark theme", "Rename the heading to Nova Studio"];
+  const quickPrompts = ["Explain the current architecture", "Add a customer feedback section", "Rename the heading to Nova Studio"];
 
   const sortedConversations = [...(bundle.conversations || [])].sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt));
   const defaultConversationId = [...(bundle.conversations || [])].sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt))[0]?.id || null;
@@ -522,6 +529,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     if (tab === "preview" || tab === "code" || tab === "files" || tab === "changes" || tab === "checks") setRightTab(tab);
   }
 
+  const activityEvents = agentEvents.filter((e) => e.type !== "final" && e.type !== "delta");
+  const lastActivity = activityEvents[activityEvents.length - 1];
+
   const fileGroups = new Map<string, WorkspaceFile[]>();
   for (const file of bundle.files.filter((f) => f.path.toLowerCase().includes(fileQuery.toLowerCase()))) {
     const group = file.path.includes("/") ? file.path.split("/").slice(0, -1).join("/") : "(root)";
@@ -537,18 +547,26 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         <span className={`nx-pill hidden md:inline-flex ${bundle.project.lastBuildStatus === "success" ? "success" : bundle.project.lastBuildStatus === "failed" ? "error" : "warning"}`}>{bundle.project.lastBuildStatus === "success" ? `Built v${bundle.project.previewVersion}` : bundle.project.lastBuildStatus === "failed" ? "Build issue" : "Draft"}</span>
       </div>
       <div className="flex items-center gap-1.5">
-        <button className="nx-button sm ws-hide-mobile" onClick={() => setModal("checkpoints")} title="Checkpoints"><History size={14} /> <span className="hidden xl:inline">History</span></button>
-        <button className="nx-button sm" onClick={() => setModal("github")} title="GitHub sync"><GitBranch size={14} /> <span className="ws-hide-mobile">{bundle.project.repositoryFullName ? "Synced" : "GitHub"}</span></button>
-        <button className="nx-button sm" onClick={() => setModal("deploy")} title="Deploy with Vercel"><Rocket size={14} /> <span className="ws-hide-mobile">{bundle.project.deploymentUrl ? "Live" : "Deploy"}</span></button>
+        <button className="nx-button sm" onClick={() => setModal("checkpoints")} title="Checkpoints & recovery history"><History size={14} /> <span className="hidden xl:inline">History</span></button>
         <button className="nx-button sm" onClick={runBuild} disabled={building}><Play size={13} /> <span className="ws-hide-mobile">{building ? "Building" : "Build"}</span></button>
-        <a href={`/api/projects/${bundle.project.id}/download`} className="nx-button sm ws-hide-mobile" title="Download project ZIP"><Download size={14} /></a>
-        <Link href="/settings" className="nx-button sm ghost ws-hide-mobile" title="Settings"><Settings size={15} /></Link>
-        <ThemeToggle />
+        <button className="nx-button sm" onClick={() => setModal("deploy")} title="Deploy with Vercel"><Rocket size={14} /> <span className="ws-hide-mobile">{bundle.project.deploymentUrl ? "Live" : "Deploy"}</span></button>
+        <Link href="/settings" className="nx-button sm ghost" title="Settings"><Settings size={15} /></Link>
+        <div className="ws-menu-wrap">
+          <button className="nx-button sm ghost" style={{ padding: "7px 8px" }} onClick={() => setTopMenuOpen((v) => !v)} title="More actions" aria-label="More actions" aria-expanded={topMenuOpen}><MoreHorizontal size={16} /></button>
+          {topMenuOpen && <>
+            <button className="ws-menu-backdrop" onClick={() => setTopMenuOpen(false)} aria-label="Close menu" />
+            <div className="ws-menu" role="menu">
+              <button className="ws-menu-item" role="menuitem" onClick={() => { setTopMenuOpen(false); setModal("github"); }}><GitBranch size={13} /> {bundle.project.repositoryFullName ? "GitHub · Synced" : "GitHub sync"}</button>
+              <a className="ws-menu-item" role="menuitem" href={`/api/projects/${bundle.project.id}/download`} onClick={() => setTopMenuOpen(false)}><Download size={13} /> Download project (.zip)</a>
+              <div className="ws-menu-item" style={{ justifyContent: "space-between" }}><span>Theme</span><ThemeToggle /></div>
+            </div>
+          </>}
+        </div>
       </div>
     </header>
 
     <div className="ws-mobile-tabs">
-      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"], ["changes", FileDiff, "Changes"], ["checks", ListChecks, "Checks"], ["nav", Layers, "Menu"]] as const).map(([id, Icon, label]) => (
+      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"], ["nav", Layers, "Menu"]] as const).map(([id, Icon, label]) => (
         <button key={id} onClick={() => selectMobileTab(id)} className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[11.5px] font-bold" style={{ color: mobileTab === id ? "var(--brand)" : "var(--muted)", borderBottom: mobileTab === id ? "2px solid var(--brand)" : "2px solid transparent" }} aria-label={label}>
           <Icon size={14} /><span className="ws-hide-mobile">{label}</span>
         </button>
@@ -596,7 +614,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           ))}
           {!filteredProjects.length && <div className="px-2 py-1 text-[11.5px] nx-muted">No projects match “{navQuery}”.</div>}
 
-          <div className="ws-nav-label mt-4">Conversations · this project</div>
+          <div className="ws-nav-label mt-3">Conversations · this project</div>
           {filteredConversations.map((c) => (
             <div key={c.id} className={`ws-nav-row ${c.id === activeConversationId ? "active" : ""}`}>
               <button onClick={() => { setActiveConversationId(c.id); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
@@ -612,7 +630,11 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           ))}
           {!filteredConversations.length && <div className="px-2 py-1 text-[11.5px] nx-muted">No conversations yet — start a New Chat.</div>}
 
-          <div className="ws-nav-label mt-4" id="ws-rules">Rules & instructions ({activeInstructions} active)</div>
+          <button type="button" id="ws-rules" className="ws-nav-label mt-3 flex w-full items-center gap-1" onClick={() => setRulesOpen((v) => !v)} aria-expanded={rulesOpen}>
+            <span className="flex-1 text-left">Rules & instructions ({activeInstructions} active)</span>
+            <ChevronRight size={12} className={`transition-transform ${rulesOpen ? "rotate-90" : ""}`} />
+          </button>
+          {rulesOpen && <>
           <form onSubmit={addInstruction} className="space-y-2 px-1">
             <textarea className="nx-input nx-textarea" style={{ minHeight: 56, fontSize: 12, padding: 8 }} placeholder="e.g. Always keep the search bar visible; use indigo accents…" value={instructionText} onChange={(e) => setInstructionText(e.target.value)} aria-label="New project instruction" />
             <div className="flex items-center gap-2">
@@ -635,10 +657,11 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             ))}
             {!bundle.instructions.length && <p className="px-1 text-[11.5px] nx-muted">No rules yet. Rules persist across sessions and model switches.</p>}
           </div>
+          </>}
 
-          <div className="ws-nav-label mt-4">Activity</div>
+          <div className="ws-nav-label mt-3">Activity</div>
           <button className="ws-nav-row" onClick={() => setModal("checkpoints")}><History size={13} /> <span className="flex-1 text-left">Checkpoints & recovery</span></button>
-          {bundle.builds.slice(0, 3).map((b) => (
+          {bundle.builds.slice(0, 1).map((b) => (
             <button key={b.id} className="ws-nav-row" onClick={() => openRight("terminal")}>
               <span className={`h-2 w-2 rounded-full ${b.status === "success" ? "bg-emerald-500" : "bg-rose-500"}`} />
               <span className="flex-1 text-left">Build {b.status} · v{b.previewVersion}</span>
@@ -648,15 +671,24 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         </div>
 
         <div className="ws-nav-foot">
-          <div className="flex items-center gap-3 px-1 text-[11px] font-semibold">
-            <span className="inline-flex items-center gap-1.5"><GitBranch size={13} style={{ color: integrations.github ? "var(--mint)" : "var(--muted)" }} /> GitHub {integrations.github ? "connected" : "—"}</span>
-            <span className="inline-flex items-center gap-1.5"><Rocket size={13} style={{ color: integrations.vercel ? "var(--mint)" : "var(--muted)" }} /> Vercel {integrations.vercel ? "connected" : "—"}</span>
+          <div className="flex items-center gap-2 px-1">
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[11.5px] font-semibold" title={currentUser.email}>{currentUser.name}</div>
+              <div className="truncate text-[10.5px] nx-muted" title={currentUser.email}>{currentUser.email}</div>
+            </div>
+            <div className="ws-menu-wrap">
+              <button className="nx-button sm ghost" style={{ padding: 6 }} onClick={() => setFootMenuOpen((v) => !v)} title="Account & integrations" aria-label="Account and integrations menu" aria-expanded={footMenuOpen}><MoreHorizontal size={15} /></button>
+              {footMenuOpen && <>
+                <button className="ws-menu-backdrop" onClick={() => setFootMenuOpen(false)} aria-label="Close menu" />
+                <div className="ws-menu up" role="menu">
+                  <button className="ws-menu-item" role="menuitem" onClick={() => { setFootMenuOpen(false); setModal("github"); }}><GitBranch size={13} style={{ color: integrations.github ? "var(--mint)" : "var(--muted)" }} /> GitHub {integrations.github ? "· connected" : "· not connected"}</button>
+                  <button className="ws-menu-item" role="menuitem" onClick={() => { setFootMenuOpen(false); setModal("deploy"); }}><Rocket size={13} style={{ color: integrations.vercel ? "var(--mint)" : "var(--muted)" }} /> Vercel {integrations.vercel ? "· connected" : "· not connected"}</button>
+                  <Link className="ws-menu-item" role="menuitem" href="/settings" onClick={() => setFootMenuOpen(false)}><Settings size={13} /> Settings</Link>
+                  <button className="ws-menu-item" role="menuitem" onClick={logout}><LogOut size={13} /> Sign out</button>
+                </div>
+              </>}
+            </div>
           </div>
-          <div className="mt-2 flex items-center gap-2">
-            <Link href="/settings" className="nx-button sm ghost flex-1 justify-center"><Settings size={13} /> Settings</Link>
-            <button onClick={logout} className="nx-button sm ghost flex-1 justify-center"><LogOut size={13} /> Sign out</button>
-          </div>
-          <div className="mt-2 truncate px-1 text-[11px] nx-muted" title={currentUser.email}>{currentUser.name} · {currentUser.email}</div>
         </div>
       </aside>
 
@@ -666,7 +698,6 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         <div className="ws-chat-head">
           <div className="min-w-0">
             <div className="truncate text-[13px] font-bold">{activeConversation?.title || bundle.project.name}</div>
-            <div className="text-[10.5px] nx-muted">{mode === "plan" ? "Plan — read-only roadmap, no file edits" : mode === "build" ? "Build — creates, edits & verifies files" : "Chat — read-only inspection & Q&A"}</div>
           </div>
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-1" role="tablist" aria-label="Agent mode">
@@ -692,11 +723,6 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             {!bundle.files.length && <button className="nx-button primary mt-3 w-full justify-center" onClick={approvePlanAndBuild}><CheckCircle2 size={14} /> Approve plan & start build</button>}
           </div>
         )}
-
-        <div className="flex items-center justify-between border-b px-3 py-1.5 text-[11px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-          <span className="font-semibold">{activeInstructions} active rule{activeInstructions === 1 ? "" : "s"} applied to every session</span>
-          <button className="font-bold underline" style={{ color: "var(--brand)" }} onClick={() => { setMobileTab("nav"); document.getElementById("ws-rules")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>Manage rules</button>
-        </div>
 
         <div ref={chatScrollRef} className="ws-chat-scroll">
           {!visibleMessages.length && !agentBusy && (
@@ -724,10 +750,22 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               <div className="whitespace-pre-wrap break-words">{streamingText}<span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse align-text-bottom" style={{ background: "var(--brand)" }} /></div>
             </div>
           )}
-          {agentEvents.filter((e) => e.type !== "final" && e.type !== "delta").map((event, index) => (
-            <div key={index} className="rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: event.type === "error" || event.type === "fallback" ? "var(--red)" : "var(--muted)" }}>{event.type.toUpperCase()}: {event.message.slice(0, 300)}</div>
-          ))}
-          {agentBusy && !streamingText && <div className="flex items-center gap-2 px-1 text-[12px] nx-muted"><Loader2 size={14} className="animate-spin" style={{ color: "var(--brand)" }} /> Working through tools & verification…</div>}
+          {(agentBusy || activityEvents.length > 0) && (
+            <div className="ws-exec-status">
+              <div className="flex items-center gap-2">
+                {agentBusy ? <Loader2 size={13} className="animate-spin shrink-0" style={{ color: "var(--brand)" }} /> : <CheckCircle2 size={13} className="shrink-0 text-emerald-500" />}
+                <span className="min-w-0 flex-1 truncate text-[11.5px]">{streamingText ? "Generating response…" : lastActivity ? `${lastActivity.type === "error" || lastActivity.type === "fallback" ? "⚠ " : ""}${lastActivity.message.slice(0, 160)}` : "Working through tools & verification…"}</span>
+                {activityEvents.length > 0 && <button className="shrink-0 text-[11px] font-bold underline" style={{ color: "var(--brand)" }} onClick={() => setShowEvents((v) => !v)} aria-expanded={showEvents}>{showEvents ? "Hide details" : "Details"}</button>}
+              </div>
+              {showEvents && (
+                <div className="mt-1.5 max-h-52 space-y-1 overflow-y-auto">
+                  {activityEvents.map((event, index) => (
+                    <div key={index} className="rounded-md px-2 py-1 font-mono text-[10.5px] leading-relaxed" style={{ background: "var(--surface)", color: event.type === "error" || event.type === "fallback" ? "var(--red)" : "var(--muted)" }}>{event.type.toUpperCase()}: {event.message.slice(0, 300)}</div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {!agentBusy && lastFailed && (
             <div className="flex items-center gap-2 rounded-xl border px-3 py-2 text-[12px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
               <span className="flex-1">Last session stopped before finishing.</span>
@@ -762,7 +800,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               </select>
             </label>
             <span className={`nx-pill ${providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? "success" : "warning"}`}>{providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? `${providerStatus.configuredProviders} external key(s)` : "Local · no paid calls"}</span>
-            <span className="ml-auto hidden sm:inline">Shift+Enter new line · {bundle.project.stack.toUpperCase()}</span>
+            <span className="ml-auto hidden sm:inline">Shift+Enter for a new line</span>
           </div>
         </div>
       </section>
@@ -775,9 +813,22 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           <button className={`ws-panel-tab ${rightTab === "code" ? "active" : ""}`} onClick={() => openRight("code")}><Code2 size={13} /> Code</button>
           <button className={`ws-panel-tab ${rightTab === "files" ? "active" : ""}`} onClick={() => openRight("files")}><FolderTree size={13} /> Files{lastChangedPaths.length ? ` (${lastChangedPaths.length} changed)` : ""}</button>
           <button className={`ws-panel-tab ${rightTab === "terminal" ? "active" : ""}`} onClick={() => openRight("terminal")}><Terminal size={13} /> Terminal{latestBuild ? <span className={latestBuild.status === "success" ? "text-emerald-500" : "text-rose-500"}> ●</span> : null}</button>
-          <button className={`ws-panel-tab ${rightTab === "changes" ? "active" : ""}`} onClick={() => openRight("changes")}><FileDiff size={13} /> Changes{changesData.changed.length ? <span className="nx-pill warning" style={{ padding: "0 6px", fontSize: 10 }}>{changesData.changed.length}</span> : null}</button>
-          <button className={`ws-panel-tab ${rightTab === "checks" ? "active" : ""}`} onClick={() => openRight("checks")}><ListChecks size={13} /> Checks{checksSummary.latest ? <span className={checksSummary.latest.status === "success" ? "text-emerald-500" : "text-rose-500"}> ●</span> : null}</button>
+          <div className="ws-menu-wrap">
+            <button className={`ws-panel-tab ${rightTab === "changes" || rightTab === "checks" ? "active" : ""}`} onClick={() => setMoreMenuOpen((v) => !v)} aria-expanded={moreMenuOpen} aria-haspopup="menu">
+              {rightTab === "changes" ? <><FileDiff size={13} /> Changes</> : rightTab === "checks" ? <><ListChecks size={13} /> Checks</> : <><MoreHorizontal size={13} /> More</>}
+              <ChevronDown size={11} />
+              {rightTab !== "changes" && rightTab !== "checks" && changesData.changed.length > 0 ? <span className="text-amber-500" title={`${changesData.changed.length} changed file(s)`}>•</span> : null}
+            </button>
+          </div>
         </div>
+
+        {moreMenuOpen && <>
+          <button className="ws-menu-backdrop" onClick={() => setMoreMenuOpen(false)} aria-label="Close menu" />
+          <div className="ws-menu" style={{ top: 46, right: 8, minWidth: 176 }} role="menu">
+            <button className="ws-menu-item" role="menuitem" onClick={() => { setMoreMenuOpen(false); openRight("changes"); }}><FileDiff size={13} /> Changes{changesData.changed.length ? <span className="nx-pill warning" style={{ padding: "0 6px", fontSize: 10, marginLeft: "auto" }}>{changesData.changed.length}</span> : null}</button>
+            <button className="ws-menu-item" role="menuitem" onClick={() => { setMoreMenuOpen(false); openRight("checks"); }}><ListChecks size={13} /> Checks{checksSummary.latest ? <span className={checksSummary.latest.status === "success" ? "text-emerald-500" : "text-rose-500"} style={{ marginLeft: "auto" }}>●</span> : null}</button>
+          </div>
+        </>}
 
         {rightTab === "preview" && (
           <div className="flex min-h-0 flex-1 flex-col">
