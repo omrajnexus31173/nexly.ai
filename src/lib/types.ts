@@ -42,4 +42,5 @@ export type BuildResult = {
   durationMs: number;
   previewVersion: number;
   previewHtml?: string;
+  previewStored?: boolean;
 };

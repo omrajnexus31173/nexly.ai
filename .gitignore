@@ -7,3 +7,4 @@ node_modules/
 .nexly-pgdata/
 tsconfig.tsbuildinfo
 .env.supabase.local
+.nexly-storage/

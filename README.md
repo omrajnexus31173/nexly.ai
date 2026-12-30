@@ -14,7 +14,7 @@ NEXLY is a fullstack, autonomous software-development platform built with Next.j
 - **Provider-independent AI orchestration:** official adapters for OpenAI, Anthropic, Google Gemini, and DeepSeek; local deterministic architect included; health tracking, circuit breakers, exponential backoff, fallback, and usage/error logging.
 - **Strict budget safety:** external billable models remain disabled until the user explicitly authorizes paid usage, sets a monthly budget, and configures a provider key or server environment key.
 - **Real file tools:** `get_project_context`, `list_files`, `read_file`, `search_files`, `create_file`, `edit_file`, `delete_file`, `install_package` (allowlisted metadata only, no arbitrary host installs), `run_build`, and `create_checkpoint`.
-- **Isolated preview compiler:** per-project workspace under `.nexly-workspaces/<id>`, in-memory esbuild bundling for React/Vite and Next.js client components, JavaScript syntax checks for HTML/CSS/JS and Node source, preview artifact in `.nexly-builds/<id>/index.html`, served in a sandboxed iframe.
+- **Isolated preview compiler:** per-project workspace under `.nexly-workspaces/<id>`, in-memory esbuild bundling for React/Vite and Next.js client components, JavaScript syntax checks for HTML/CSS/JS and Node source, preview artifact persisted to object storage (see *Persistent storage* below), served in a sandboxed iframe.
 - **GitHub integration:** OAuth or encrypted personal token, repository creation/linking, explicit-authorization Git Data API commits, branch creation, and authorized pull with automatic checkpointing.
 - **Vercel integration:** OAuth or encrypted access token, GitHub-backed Vercel project setup, encrypted environment-variable submission, preview/production deployments, status polling, and deployment events. Live URLs are displayed **only** when Vercel reports `READY`.
 - **Portability:** editable code editor with autosave checkpoints, checkpoint restore, project ZIP export, and encrypted account data export.
@@ -30,6 +30,7 @@ Full annotated checklist: [`.env.example`](.env.example). Summary:
 | `DATABASE_URL` | **Yes** (build + runtime) | PostgreSQL connection string (Supabase pooler or any Postgres). The build fails without it because server modules import the DB pool. |
 | `SECRET_ENCRYPTION_KEY` (or `SESSION_SECRET`) | **Yes in production** | AES-256-GCM vault key for stored credentials. The app refuses to encrypt/decrypt credentials without it when `NODE_ENV=production`. Generate: `openssl rand -base64 32` |
 | `NEXT_PUBLIC_APP_URL` | For OAuth | Public origin; must match OAuth app callback URLs |
+| `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` | **Yes in production** | Persistent preview storage (Supabase Storage). Dashboard → `nexly-platform` → Settings → API. Server-only; never prefix with `NEXT_PUBLIC_`. Production refuses local-disk fallback without them |
 | `GITHUB_CLIENT_ID/SECRET`, `VERCEL_CLIENT_ID/SECRET` | Optional | OAuth apps; personal access tokens in Settings work without them |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` | Optional | Platform-scope AI keys (per-user keys in Settings take precedence). Paid calls also need per-user authorization + monthly budget |
 
@@ -51,14 +52,28 @@ DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5433/postgres npm run dev
 - **Production database (provisioned 2026-12-30):** dedicated Supabase project **`nexly-platform`** (ref `szhdghyfdikpbbhotwwi`, region `ap-south-1`, PostgreSQL 17) in org `ixutbgjogzdgvvbszest`. The previously recorded project (`gffujipfgqhrykwjexfa`) was confirmed removed (404) and the account's other 6 projects are unrelated/paused, so a new dedicated project was created with explicit authorization. Migrations `create_nexly_core_tables` + `create_nexly_project_tables` (the 0000 schema) plus idempotent application of 0001+0002 are recorded/applied; verified: 15 tables, 23 foreign keys, 30 indexes, 12 RLS-enabled tables with 12 tenant policies, and a live two-tenant isolation probe under an RLS-enforced role (probe rows deleted afterwards; database left empty).
 - Production `DATABASE_URL` uses the Supabase **pooler**: `postgresql://postgres.szhdghyfdikpbbhotwwi:<DB_PASSWORD>@aws-0-ap-south-1.pooler.supabase.com:5432/postgres` (password from the Supabase dashboard — never commit it). PGlite (`npm run db:dev`) remains strictly a local-development database; `drizzle.config.ts` refuses a localhost database when `NODE_ENV=production`.
 
+## Persistent storage (serverless-safe)
+
+NEXLY must not depend on the host filesystem in production (Vercel functions are ephemeral and scale across instances). Data is placed as follows (`src/lib/storage.ts`):
+
+| Data | Home | Why |
+|---|---|---|
+| Source files, instructions, checkpoints, build records, conversations, assets | PostgreSQL (`project_files`, `project_checkpoints`, …) | Source of truth; survives any host |
+| Build *staging* (files materialised for esbuild) | OS temp dir, per build, deleted after | Scratch only — always re-derivable from PostgreSQL |
+| Compiled preview artifacts (single-file HTML) | **Supabase Storage**, private bucket `nexly-previews`, key `previews/<userId>/<projectId>/v<previewVersion>.html` | Survives across serverless instances; versioned for rollback |
+
+- Access is server-side only via the service role key; the bucket is **private**. The preview route enforces ownership from PostgreSQL (`getOwnedProject`) before fetching, so tenants can never read each other's previews. Local development falls back to `./.nexly-storage/` automatically; production **fails loudly** instead of silently using ephemeral disk when `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY` are missing.
+- Cost at launch: **$0** — Supabase Free includes 1 GB of Storage and 10 GB/month of bandwidth (org-wide, shared with the database). Overage is only possible on paid plans ($0.0213/GB-month beyond the included 100 GB on Pro). Alternatives evaluated: Vercel Blob (simple, but per-GB + operations pricing and a second vendor), AWS S3 (cheapest headline $/GB, most operations/egress overhead), Cloudflare R2 (cheapest at scale, zero egress — revisit if preview egress outgrows the free bandwidth pool).
+- Lifecycle note: old preview versions are retained for rollback. A future cleanup job should prune versions older than the current one per project.
+
 ## Vercel deployment (platform)
 
 1. Create/import the project in Vercel (framework: Next.js; no custom build settings needed).
-2. Set `DATABASE_URL` and `SECRET_ENCRYPTION_KEY` (see checklist above) for Production + Preview.
-3. Apply migrations 0001+0002 to that database, then deploy.
+2. Set `DATABASE_URL`, `SECRET_ENCRYPTION_KEY`, `SESSION_SECRET`, `NEXT_PUBLIC_APP_URL`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` (see checklist above) for Production + Preview.
+3. Migrations 0000→0001→0002 are already applied on Supabase `nexly-platform`, and the private `nexly-previews` storage bucket is created — then deploy.
 4. Optional: set GitHub/Vercel OAuth apps with callbacks `${NEXT_PUBLIC_APP_URL}/api/integrations/github/callback` and `.../vercel/callback`.
 
-Status: the production build passes and the Supabase database above is provisioned and verified. The connected Vercel account (`omrajnexus31173`) has **no NEXLY project yet and nothing is deployed** — creating the project, setting env vars, and deploying still need an explicit go-ahead. The development sandbox cannot reach Supabase directly (outbound network restricted), so the app was verified against the identical schema on local PGlite; the first real pooler connection will happen on Vercel.
+Status: the production build passes and the Supabase database above is provisioned and verified. The connected Vercel account (`omrajnexus31173`) has **no NEXLY project yet and nothing is deployed** — creating the project, setting env vars, and deploying still need an explicit go-ahead. The development sandbox cannot reach Supabase directly (outbound network restricted), so the app was verified against the identical schema on local PGlite and the Supabase Storage adapter is covered by unit tests with a stubbed transport; the first real pooler + Storage connections will happen on Vercel.
 
 ## Honest limitations
 

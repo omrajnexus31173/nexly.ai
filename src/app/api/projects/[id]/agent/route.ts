@@ -7,6 +7,11 @@ import { apiErrorResponse, rateLimit } from "@/lib/security";
 import type { OperatingMode } from "@/lib/types";
 import { eq } from "drizzle-orm";
 
+// Agent sessions stream over SSE and may run multi-step builds; allow the
+// longest platform function duration and never statically cache the response.
+export const maxDuration = 300;
+export const dynamic = "force-dynamic";
+
 interface AttachmentInput { name: string; content: string; kind?: string }
 
 function sanitizeAttachments(raw: unknown): AttachmentInput[] {

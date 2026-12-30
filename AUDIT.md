@@ -120,3 +120,57 @@ Scope: prove genuine end-to-end function (not just compilation) after the repair
 - Image-generation success path with a real key (honest gating verified live).
 - App server ↔ Supabase pooler connectivity from a network that can reach Supabase (sandbox egress blocked).
 - Vercel deployment itself (not authorized yet).
+
+## Infrastructure readiness (2026-12-30)
+
+Scope: production-safe persistent storage + serverless readiness. No deployment, no purchases, no new external projects, no production env changes.
+
+### Deployment source verification
+- `git ls-remote origin arena/f40626c4-nexly-ai` = `b7848d61f838b50aba95356cb584d99b4ac2668a` (== local HEAD at phase start); tree clean. This branch/commit is the intended deployment source. Note: `main` still points at the pre-work baseline `0eaf1cf` — deploy from this branch directly, or merge to `main` first when deployment is approved (merge not performed; needs approval).
+
+### Storage architecture (implemented)
+Problem found: builds staged sources in cwd `.nexly-workspaces/<id>/` and wrote preview artifacts to `.nexly-builds/<id>/index.html` — both ephemeral/unshared on Vercel serverless.
+Design (`src/lib/storage.ts`, adapter interface):
+- **PostgreSQL = source of truth** (already true): source files, checkpoints (full snapshots), builds, conversations, messages, asset blobs. Survives any host.
+- **Build staging = OS temp dir** (`fs.mkdtemp(os.tmpdir()/nexly-build-…)`), deleted in `finally`. Scratch only; re-materialised from PostgreSQL per build. Verified: zero staging leftovers after E2E.
+- **Preview artifacts → Supabase Storage**: private bucket `nexly-previews` (created + verified live on project `szhdghyfdikpbbhotwwi`), keys `previews/<userId>/<projectId>/v<version>.html`, service-role REST access (server-only), ownership enforced in the preview route via PostgreSQL before fetch. Local dev falls back to `./.nexly-storage/`; **production without `SUPABASE_URL`+`SUPABASE_SERVICE_ROLE_KEY` throws a loud config error** instead of silently using ephemeral disk (builds still succeed from PostgreSQL sources; preview persistence failure is logged in build output + `previewStored:false`).
+- Regression found & fixed during implementation: diagnostic-path normalization in `scaffold.ts` repair logic assumed the legacy `.nexly-workspaces/` prefix; temp staging broke auto-repair (E2E caught it: syntax-error repair check failed). Fixed at both layers (staging-agnostic stripping in scaffold + proper relativization in `build.ts`); E2E back to 25/25.
+- Sandbox egress cannot reach `*.supabase.co` (curl 000), so a live Storage upload/download round-trip could not be run from here: bucket creation/verification done live via the Supabase API; adapter covered by unit tests with stubbed `fetch` (URL/headers/upsert/404/500 mapping) + local-adapter end-to-end via E2E. First real Storage REST call happens on Vercel.
+
+### Options evaluated (costs/limits)
+- **Supabase Storage (selected)**: inside the existing project; Free = 1 GB storage + 10 GB/mo bandwidth org-wide (shared with DB); Pro ($25/mo) includes 100 GB, overage $0.0213/GB-mo. Preview artifacts are ~50 KB–1 MB, versioned — free tier holds thousands of previews. Zero new vendors/credentials beyond the existing service-role key.
+- Vercel Blob: simplest DX, but per-GB storage + operations + egress pricing, second vendor. Rejected for now.
+- AWS S3: ~$0.023/GB-mo headline, plus request/egress fees and IAM/ops overhead. Rejected for now.
+- Cloudflare R2: ~$0.015/GB-mo, 10 GB free, zero egress — cheapest at scale; revisit if preview egress approaches the free bandwidth pool.
+No paid service was purchased or enabled; everything runs on the existing free-plan project.
+
+### DATABASE_URL / connection strategy (re-verified)
+- Supabase `db` + `pooler` services `ACTIVE_HEALTHY` today. Production URL: pooler `postgresql://postgres.szhdghyfdikpbbhotwwi:<password>@aws-0-ap-south-1.pooler.supabase.com:5432/postgres`. Serverless note: prefer the transaction pooler (port 6543) under high instance counts; the app's `pg` pool (`max: 12`, reused via `globalThis` outside production) is compatible (no named prepared statements). `drizzle.config.ts` refuses localhost DBs in production. PGlite remains dev-only.
+
+### Serverless compatibility review
+- esbuild runs in-process (allowlist bundling, no shell) — compatible; `serverExternalPackages: ["esbuild"]` already set.
+- Agent (SSE streaming) + build routes now declare `maxDuration = 300` and `dynamic = "force-dynamic"` (Hobby caps at 60s regardless; Pro allows 300s). Typical builds finish in ~1–2 s; provider calls have 15 s timeouts + circuit breakers.
+- Uploads: agent attachments capped at 4 × 20 KB chars (≪ Vercel's ~4.5 MB body limit); prompts ≤ 6000 chars.
+- Preview delivery: authenticated API route proxies artifact from Storage with strict CSP + `nosniff`; no FS dependency.
+- `settings/rls` route reads `src/db/0001_rls.sql` from disk: added `outputFileTracingIncludes` so the file is bundled into the serverless function.
+- Rate limits remain in-memory per instance (documented accepted limitation; move to DB/Redis when scaling beyond one instance).
+
+### Required production env vars (where configured)
+| Variable | Configure in | Notes |
+|---|---|---|
+| `DATABASE_URL` | Vercel project env (Production+Preview) | Supabase pooler string; password from Supabase dashboard |
+| `SECRET_ENCRYPTION_KEY` | Vercel project env | `openssl rand -base64 32`; vault refuses prod without it |
+| `SESSION_SECRET` | Vercel project env | Session signing + OAuth state HMAC key |
+| `NEXT_PUBLIC_APP_URL` | Vercel project env + GitHub/Vercel OAuth apps | Must match callback URLs exactly |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Vercel project env | Dashboard → nexly-platform → Settings → API; server-only secrets |
+| `GITHUB_CLIENT_ID/SECRET`, `VERCEL_CLIENT_ID/SECRET` | Vercel env + respective OAuth apps | Optional (PAT fallback exists) |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` | Vercel env (platform scope) | Optional; per-user keys in Settings take precedence |
+
+### Regression results (after infra changes, actual runs)
+`tsc` clean · `eslint` clean · unit tests **32/32** (incl. 8 new storage tests) · `next build` PASS · live E2E **25/25 PASS** (preview artifacts now written via storage adapter; staging cleanup verified) · mock integrations **5/5 PASS**.
+
+### Remaining blockers / next steps
+1. **Your approval to deploy** (create Vercel project from `arena/f40626c4-nexly-ai` @ `b7848d6`+, set env vars above). Decision: deploy branch directly or merge to `main` first.
+2. First live app→Supabase (pooler + Storage REST) connection happens at deploy; verify preview persistence across instances then.
+3. Real credentials still needed for: GitHub/Vercel provider calls, AI providers, image-generation success path.
+4. Lifecycle TODO: prune old preview versions in `nexly-previews` (retained for rollback now); move rate limits to shared store at multi-instance scale.

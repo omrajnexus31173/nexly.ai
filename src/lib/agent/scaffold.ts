@@ -541,7 +541,11 @@ export function patchProjectFiles(existing: Record<string, string>, prompt: stri
     const repairableSources = ["src/App.tsx", "src/data.ts", "src/main.tsx", "app/page.tsx", "app/workspace.tsx", "lib/data.ts"];
     const affected = diagnostics.map((d) => {
       if (!d.file) return null;
-      const normalized = d.file.replace(/\\/g, "/").replace(/^.*?\.nexly-workspaces\/[^/]+\//, "").replace(/^\.\//, "");
+      const normalized = d.file
+        .replace(/\\/g, "/")
+        .replace(/^.*(?:\.nexly-workspaces\/[^/]+\/|nexly-build-[^/]+\/)/, "")
+        .replace(/^(\.\.?\/)+/, "")
+        .replace(/^\//, "");
       return repairableSources.includes(normalized) ? normalized : null;
     }).filter((file): file is string => Boolean(file));
     if (affected.length) {
