@@ -1,11 +1,31 @@
 import { db } from "@/db";
-import { projectMessages, projects } from "@/db/schema";
+import { conversations, projectMessages, projects } from "@/db/schema";
 import { runAgentSession } from "@/lib/agent/engine";
 import { requireApiUser } from "@/lib/auth";
-import { getOwnedProject } from "@/lib/projects";
+import { getOwnedProject, resolveConversation } from "@/lib/projects";
 import { apiErrorResponse, rateLimit } from "@/lib/security";
 import type { OperatingMode } from "@/lib/types";
 import { eq } from "drizzle-orm";
+
+// Agent sessions stream over SSE and may run multi-step builds; allow the
+// longest platform function duration and never statically cache the response.
+export const maxDuration = 300;
+export const dynamic = "force-dynamic";
+
+interface AttachmentInput { name: string; content: string; kind?: string }
+
+function sanitizeAttachments(raw: unknown): AttachmentInput[] {
+  if (!Array.isArray(raw)) return [];
+  const attachments: AttachmentInput[] = [];
+  for (const item of raw.slice(0, 4)) {
+    if (!item || typeof item !== "object") continue;
+    const name = String((item as { name?: unknown }).name || "attachment").slice(0, 120);
+    const content = String((item as { content?: unknown }).content || "").slice(0, 20_000);
+    const kind = String((item as { kind?: unknown }).kind || "text").slice(0, 20);
+    if (content) attachments.push({ name, content, kind });
+  }
+  return attachments;
+}
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
@@ -19,24 +39,51 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     if (!prompt || prompt.length > 6000) return Response.json({ error: "Prompt must be between 1 and 6000 characters." }, { status: 400 });
     const mode: OperatingMode = ["plan", "build", "chat"].includes(body.mode) ? body.mode : "chat";
     const preference = String(body.preference || "auto").slice(0, 40);
-    await db.insert(projectMessages).values({ userId: user.id, projectId: id, role: "user", content: prompt, mode });
+    const attachments = sanitizeAttachments(body.attachments);
+    const conversation = await resolveConversation(user.id, id, typeof body.conversationId === "string" ? body.conversationId : null);
+
+    const attachmentContext = attachments
+      .map((a) => `\n\n--- Attachment: ${a.name} (${a.kind}) ---\n${a.content.slice(0, 12_000)}`)
+      .join("");
+    const effectivePrompt = attachments.length ? `${prompt}${attachmentContext}` : prompt;
+
+    await db.insert(projectMessages).values({
+      userId: user.id,
+      projectId: id,
+      conversationId: conversation.id,
+      role: "user",
+      content: prompt,
+      mode,
+      metadata: attachments.length ? { attachments: attachments.map((a) => ({ name: a.name, kind: a.kind, size: a.content.length })) } : {},
+    });
+    if (conversation.title === "New conversation" || conversation.title === "Main conversation") {
+      await db.update(conversations).set({ title: prompt.slice(0, 48), updatedAt: new Date() }).where(eq(conversations.id, conversation.id));
+    } else {
+      await db.update(conversations).set({ updatedAt: new Date() }).where(eq(conversations.id, conversation.id));
+    }
 
     const encoder = new TextEncoder();
+    const abortController = new AbortController();
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
-        const send = (event: Record<string, unknown>) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        const send = (event: Record<string, unknown>) => {
+          try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)); }
+          catch { abortController.abort(); }
+        };
         try {
-          const result = await runAgentSession({ userId: user.id, projectId: id, prompt, mode, preference, onEvent: send });
-          await db.insert(projectMessages).values({ userId: user.id, projectId: id, role: "assistant", content: result.message || "Task completed.", mode, providerUsed: result.modelLabel, metadata: { changedPaths: result.changedPaths, fallbackFrom: result.fallbackFrom } });
+          const result = await runAgentSession({ userId: user.id, projectId: id, prompt: effectivePrompt, mode, preference, signal: abortController.signal, onEvent: send });
+          await db.insert(projectMessages).values({ userId: user.id, projectId: id, conversationId: conversation.id, role: "assistant", content: result.message || "Task completed.", mode, providerUsed: result.modelLabel, metadata: { changedPaths: result.changedPaths, fallbackFrom: result.fallbackFrom } });
           await db.update(projects).set({ status: result.changedPaths?.length ? "ready" : project.status, updatedAt: new Date() }).where(eq(projects.id, id));
           send({ type: "done", ok: result.ok, model: result.modelLabel, changedPaths: result.changedPaths });
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          await db.insert(projectMessages).values({ userId: user.id, projectId: id, role: "assistant", content: `Agent stopped: ${message}`, mode, metadata: { error: true } });
+          const aborted = abortController.signal.aborted || (error instanceof Error && error.name === "AbortError");
+          const message = aborted ? "Generation stopped by user." : error instanceof Error ? error.message : String(error);
+          await db.insert(projectMessages).values({ userId: user.id, projectId: id, conversationId: conversation.id, role: "assistant", content: aborted ? "Generation stopped. No further changes were applied; any files already written remain saved and checkpointed where applicable." : `Agent stopped: ${message}`, mode, metadata: { error: true, aborted } }).catch(() => {});
           send({ type: "error", message });
           send({ type: "done", ok: false });
-        } finally { controller.close(); }
+        } finally { try { controller.close(); } catch { /* already closed */ } }
       },
+      cancel() { abortController.abort(); },
     });
     return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive" } });
   } catch (error) { return apiErrorResponse(error); }

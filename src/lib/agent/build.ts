@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import * as esbuild from "esbuild";
@@ -6,6 +7,7 @@ import { db } from "@/db";
 import { projectBuilds, projects, type Project } from "@/db/schema";
 import { getProjectFiles } from "@/lib/projects";
 import { safeProjectPath } from "@/lib/security";
+import { artifactStorageBackend, getArtifactStorage } from "@/lib/storage";
 import type { BuildResult, Diagnostic, SupportedStack } from "@/lib/types";
 
 const ALLOWED_DEPENDENCIES = new Set(["react", "react-dom", "lucide-react"]);
@@ -17,8 +19,13 @@ const APPROVED_PACKAGE_FILES: Record<string, string> = {
   "react-dom/client": "react-dom/client.js",
   "lucide-react": "lucide-react/dist/esm/lucide-react.mjs",
 };
-const WORKSPACES_ROOT = path.join(process.cwd(), ".nexly-workspaces");
-const BUILDS_ROOT = path.join(process.cwd(), ".nexly-builds");
+// Build staging is scratch space: source files live in PostgreSQL and are
+// re-materialised into a fresh OS-temp directory for every build, then deleted.
+// This keeps builds safe on ephemeral serverless filesystems (Vercel) where a
+// cwd-relative workspace would vanish between invocations. Compiled preview
+// artifacts persist via the storage adapter (Supabase Storage in production,
+// local folder in development) — see src/lib/storage.ts.
+const LEGACY_BUILDS_ROOT = path.join(process.cwd(), ".nexly-builds");
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -28,11 +35,18 @@ function inlineJavaScript(code: string) {
   return code.replace(/<\/script>/gi, "<\\/script>");
 }
 
+// esbuild reports locations relative to cwd or absolute depending on platform;
+// normalise them to clean project-relative paths for diagnostics/repair.
+function toProjectRelative(root: string, file: string): string {
+  const absolute = path.isAbsolute(file) ? file : path.resolve(process.cwd(), file);
+  const relative = path.relative(root, absolute);
+  if (relative && !relative.startsWith("..")) return relative.split(path.sep).join("/");
+  return file.replace(root, "").replace(/^\/+/, "");
+}
+
 async function writeIsolatedWorkspace(projectId: string, fileMap: Record<string, string>) {
   const safeId = projectId.replace(/[^a-zA-Z0-9-]/g, "");
-  const root = path.join(WORKSPACES_ROOT, safeId);
-  await fs.rm(root, { recursive: true, force: true });
-  await fs.mkdir(root, { recursive: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), `nexly-build-${safeId}-`));
   for (const [rawPath, content] of Object.entries(fileMap)) {
     const clean = safeProjectPath(rawPath);
     if (!clean) continue;
@@ -147,7 +161,7 @@ export async function runProjectBuild(project: Project, fileMapOverride?: Record
   diagnostics.push(...validateDependencies(files));
   let previewHtml: string | undefined;
   const root = await writeIsolatedWorkspace(project.id, files);
-  logs.push(`[nexly/builder] Workspace isolated: .nexly-workspaces/${project.id.replace(/[^a-zA-Z0-9-]/g, "")}`);
+  logs.push(`[nexly/builder] Workspace staged in isolated temp dir (source of truth: PostgreSQL)`);
 
   try {
     if (stack === "react" || stack === "next") {
@@ -165,24 +179,32 @@ export async function runProjectBuild(project: Project, fileMapOverride?: Record
       return { status: "failed", output: logs.join("\n"), diagnostics, durationMs: Date.now() - startTime, previewVersion: project.previewVersion };
     }
     const nextVersion = project.previewVersion + 1;
-    const safeId = project.id.replace(/[^a-zA-Z0-9-]/g, "");
-    const buildDir = path.join(BUILDS_ROOT, safeId);
-    await fs.mkdir(buildDir, { recursive: true });
-    await fs.writeFile(path.join(buildDir, "index.html"), previewHtml, "utf8");
+    let previewStored = false;
+    try {
+      await getArtifactStorage().putPreview(project.userId, project.id, nextVersion, previewHtml);
+      previewStored = true;
+      logs.push(`[nexly/builder] Preview artifact persisted (v${nextVersion}, ${artifactStorageBackend()} storage)`);
+    } catch (storageError) {
+      const storageMessage = storageError instanceof Error ? storageError.message : String(storageError);
+      logs.push(`[nexly/builder] WARNING: preview artifact could not be stored (${storageMessage}). Source files are safe in PostgreSQL; rebuild to regenerate the preview.`);
+    }
     logs.push(`[nexly/builder] Build successful in ${Date.now() - startTime}ms · preview v${nextVersion}`);
-    return { status: "success", output: logs.join("\n"), diagnostics, durationMs: Date.now() - startTime, previewVersion: nextVersion, previewHtml };
+    return { status: "success", output: logs.join("\n"), diagnostics, durationMs: Date.now() - startTime, previewVersion: nextVersion, previewHtml, previewStored };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     logs.push(`[nexly/builder] ERROR: ${message}`);
     const errObject = error as { errors?: Array<{ text: string; location?: { file: string; line: number } }> };
     for (const item of errObject.errors || []) {
-      diagnostics.push({ file: item.location?.file?.replace(root, ""), line: item.location?.line, message: item.text, severity: "error" });
-      logs.push(`  ${item.location?.file?.replace(root, "") || "source"}:${item.location?.line || "?"} ${item.text}`);
+      const displayFile = item.location?.file ? toProjectRelative(root, item.location.file) : undefined;
+      diagnostics.push({ file: displayFile, line: item.location?.line, message: item.text, severity: "error" });
+      logs.push(`  ${displayFile || "source"}:${item.location?.line || "?"} ${item.text}`);
     }
     if (!diagnostics.some((d) => d.severity === "error")) {
       diagnostics.push({ message, severity: "error" });
     }
     return { status: "failed", output: logs.join("\n"), diagnostics, durationMs: Date.now() - startTime, previewVersion: project.previewVersion };
+  } finally {
+    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -212,13 +234,19 @@ export async function persistBuildResult(userId: string, projectId: string, resu
   return { record, project: updated };
 }
 
-export async function getLatestPreviewHtml(projectId: string): Promise<string | null> {
-  const safeId = projectId.replace(/[^a-zA-Z0-9-]/g, "");
-  const htmlPath = path.join(BUILDS_ROOT, safeId, "index.html");
-  const html = await fs.readFile(htmlPath, "utf8").catch(() => null);
-  if (html) return html;
+export async function getLatestPreviewHtml(userId: string, projectId: string): Promise<string | null> {
   const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
   if (!project) return null;
+  try {
+    const stored = await getArtifactStorage().getPreview(userId, projectId, project.previewVersion);
+    if (stored) return stored;
+  } catch {
+    // Storage backend unavailable (e.g. dev without config): fall through to
+    // the legacy local artifact, then to a rebuild from PostgreSQL sources.
+  }
+  const safeId = projectId.replace(/[^a-zA-Z0-9-]/g, "");
+  const legacy = await fs.readFile(path.join(LEGACY_BUILDS_ROOT, safeId, "index.html"), "utf8").catch(() => null);
+  if (legacy) return legacy;
   const fileMap = Object.fromEntries((await getProjectFiles(projectId)).map((f) => [f.path, f.content]));
   const result = await runProjectBuild(project, fileMap);
   if (result.status === "success" && result.previewHtml) {

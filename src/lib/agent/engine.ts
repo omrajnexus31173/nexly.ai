@@ -53,8 +53,9 @@ export async function runAgentSession(input: {
   mode: OperatingMode;
   preference: string;
   onEvent: (event: AgentEvent) => Promise<void> | void;
+  signal?: AbortSignal;
 }) {
-  const { userId, projectId, prompt, mode, preference, onEvent } = input;
+  const { userId, projectId, prompt, mode, preference, onEvent, signal } = input;
   let [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
   if (!project || project.userId !== userId) throw new Error("Project not found");
   const [files, instructions] = await Promise.all([
@@ -69,7 +70,11 @@ export async function runAgentSession(input: {
   let responseText = "";
   let patchSummary = "";
   const events: AgentEvent[] = [];
-  const emit = async (event: AgentEvent) => { events.push(event); await onEvent(event); };
+  const emit = async (event: AgentEvent) => {
+    if (signal?.aborted) throw new DOMException("Generation stopped by user", "AbortError");
+    events.push(event);
+    await onEvent(event);
+  };
 
   await emit({ type: "status", message: `Analyzing ${project.name} in ${mode.toUpperCase()} mode...` });
   const complexity = Math.min(10, Math.max(3, Math.round(Object.keys(fileMap).length / 2 + prompt.length / 120)));
@@ -104,13 +109,14 @@ export async function runAgentSession(input: {
       patcher.changedPaths.forEach((p) => changedPaths.add(p));
       await emit({ type: "tool", message: patcher.summary });
       if (changedPaths.size) {
+        await createCheckpoint(userId, projectId, "Before agent patch", project.lastBuildStatus);
         await saveFileMap(projectId, fileMap);
         await emit({ type: "diff", message: `Updated ${changedPaths.size} file(s)`, data: { paths: [...changedPaths] } });
       }
     }
     const buildProject = Object.keys(fileMap).length ? project : { ...project, previewVersion: 0 };
     let result = await runProjectBuild(buildProject, fileMap);
-    await emit({ type: "build", message: result.output, data: { status: result.status, diagnostics: result.diagnostics } });
+    await emit({ type: "build", message: result.output, data: { status: result.status, diagnostics: result.diagnostics, previewStored: result.previewStored ?? false, previewVersion: result.previewVersion } });
     if (result.status === "failed" && Object.keys(fileMap).length) {
       await emit({ type: "status", message: "Build error detected. Saving recovery checkpoint and diagnosing compiler output..." });
       await createCheckpoint(userId, projectId, "Before automated build repair", "failed");
@@ -120,13 +126,16 @@ export async function runAgentSession(input: {
       if (repaired.changedPaths.length) {
         await saveFileMap(projectId, fileMap);
         result = await runProjectBuild(buildProject, fileMap);
-        await emit({ type: "build", message: `Correction attempt:\n${result.output}`, data: { status: result.status, diagnostics: result.diagnostics } });
+        await emit({ type: "build", message: `Correction attempt:\n${result.output}`, data: { status: result.status, diagnostics: result.diagnostics, previewStored: result.previewStored ?? false, previewVersion: result.previewVersion } });
       }
     }
     const persisted = await persistBuildResult(userId, projectId, result);
     project = persisted.project || project;
+    const previewNote = result.previewStored === false
+      ? "Preview artifact storage is unavailable right now; the preview will be regenerated from source files when opened."
+      : "Preview is ready in the Live Preview tab.";
     responseText = result.status === "success"
-      ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged files: ${[...changedPaths].join(", ") || "build verification only"}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} Preview is ready in the Live Preview tab.`
+      ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged files: ${[...changedPaths].join(", ") || "build verification only"}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
       : `Build failed during isolated compilation. Diagnostics:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo successful preview was published. Inspect the Terminal panel.`;
     modelLabel = "NEXLY Local Architect";
     await emit({ type: "final", message: responseText });
@@ -146,7 +155,7 @@ export async function runAgentSession(input: {
       await emit({ type: "model", message: `Selected ${candidate.label}${fallbackFrom ? ` (fallback from ${fallbackFrom})` : ""}` });
       try {
         for (let turn = 0; turn < 6; turn++) {
-          const providerResponse = await invokeModel(userId, projectId, candidate, messages, AGENT_TOOL_DEFINITIONS, () => { /* SSE status streamed via events */ });
+          const providerResponse = await invokeModel(userId, projectId, candidate, messages, AGENT_TOOL_DEFINITIONS, async (chunk) => { await emit({ type: "delta", message: chunk }); });
           if (providerResponse.text) responseText += providerResponse.text;
           if (!providerResponse.toolCalls.length) {
             if (mode === "plan") {

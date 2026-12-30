@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Activity, ArrowRight, ChevronRight, CirclePlus, Clock3, Database, FolderKanban, GitBranch, LayoutDashboard, LogOut, Rocket, Search, Settings, Sparkles, Trash2, Zap } from "lucide-react";
+import { Activity, ArrowRight, Pin, PinOff, ChevronRight, CirclePlus, Clock3, Database, FolderKanban, GitBranch, LayoutDashboard, LogOut, Rocket, Search, Settings, Sparkles, Trash2, Zap } from "lucide-react";
 import { Brand } from "./Brand";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -19,6 +19,7 @@ export type DashboardProject = {
   deploymentState: string;
   deploymentUrl: string | null;
   repositoryFullName: string | null;
+  isPinned: boolean;
   updatedAt: string;
   fileCount: number;
 };
@@ -40,6 +41,11 @@ export function DashboardClient({ user, initialProjects, usage }: { user: { id: 
     setBusyId(null);
   }
   async function logout() { await fetch("/api/auth/logout", { method: "POST" }); router.push("/"); router.refresh(); }
+  async function togglePin(project: DashboardProject) {
+    const next = !project.isPinned;
+    const res = await fetch(`/api/projects/${project.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isPinned: next }) });
+    if (res.ok) setProjects((current) => current.map((p) => (p.id === project.id ? { ...p, isPinned: next } : p)).sort((x, y) => Number(y.isPinned) - Number(x.isPinned)));
+  }
 
   return <div className="app-shell-page">
     <aside className="app-sidebar">
@@ -75,7 +81,7 @@ export function DashboardClient({ user, initialProjects, usage }: { user: { id: 
 
         {projects.length === 0 ? <div className="nx-card mt-4 p-10 text-center"><Sparkles size={28} className="mx-auto" style={{ color: "var(--brand)" }} /><h3 className="mt-3 text-lg font-bold">Your studio is ready</h3><p className="nx-muted mx-auto mt-1 max-w-sm text-[13px]">Describe an app, dashboard, storefront, website, or backend API to generate your first real project.</p><Link href="/projects/new" className="nx-button primary mt-5">Create your first project <ArrowRight size={15} /></Link></div> : <div className="project-grid mt-4">
           {filtered.map((project) => <div key={project.id} className="nx-card project-card">
-            <div className="flex items-start justify-between gap-2"><div className="flex h-10 w-10 items-center justify-center rounded-xl" style={{ background: "var(--brand-soft)", color: "var(--brand)" }}><FolderKanban size={19} /></div><div className="flex items-center gap-1.5"><span className={`nx-pill ${project.lastBuildStatus === "success" ? "success" : project.lastBuildStatus === "failed" ? "error" : "warning"}`}>{project.lastBuildStatus === "success" ? "Built" : project.lastBuildStatus === "failed" ? "Build issue" : "Planning"}</span><button onClick={() => deleteProject(project.id, project.name)} disabled={busyId === project.id} className="rounded-lg p-1.5 nx-muted hover:bg-red-50 hover:text-red-600" title="Delete project" aria-label={`Delete ${project.name}`}><Trash2 size={14} /></button></div></div>
+            <div className="flex items-start justify-between gap-2"><div className="flex h-10 w-10 items-center justify-center rounded-xl" style={{ background: "var(--brand-soft)", color: "var(--brand)" }}><FolderKanban size={19} /></div><div className="flex items-center gap-1.5"><span className={`nx-pill ${project.lastBuildStatus === "success" ? "success" : project.lastBuildStatus === "failed" ? "error" : "warning"}`}>{project.lastBuildStatus === "success" ? "Built" : project.lastBuildStatus === "failed" ? "Build issue" : "Planning"}</span><button onClick={() => togglePin(project)} disabled={busyId === project.id} className="rounded-lg p-1.5 nx-muted hover:bg-violet-50 hover:text-violet-600" title={project.isPinned ? "Unpin project" : "Pin project"} aria-label={`${project.isPinned ? "Unpin" : "Pin"} ${project.name}`}>{project.isPinned ? <PinOff size={14} /> : <Pin size={14} />}</button><button onClick={() => deleteProject(project.id, project.name)} disabled={busyId === project.id} className="rounded-lg p-1.5 nx-muted hover:bg-red-50 hover:text-red-600" title="Delete project" aria-label={`Delete ${project.name}`}><Trash2 size={14} /></button></div></div>
             <div><Link href={`/projects/${project.id}`} className="text-[16px] font-bold tracking-tight hover:underline">{project.name}</Link><p className="nx-muted mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed">{project.description}</p></div>
             <div className="flex flex-wrap gap-1.5"><span className="nx-pill" style={{ fontSize: 10 }}>{project.stack.toUpperCase()}</span><span className="nx-pill" style={{ fontSize: 10 }}>{project.fileCount} files</span>{project.repositoryFullName && <span className="nx-pill" style={{ fontSize: 10 }}><GitBranch size={10} /> GitHub</span>}{project.deploymentUrl && <span className="nx-pill success" style={{ fontSize: 10 }}><Rocket size={10} /> Live</span>}</div>
             <div className="mt-auto flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}><span className="inline-flex items-center gap-1 text-[11px] nx-muted"><Clock3 size={12} /> {new Date(project.updatedAt).toLocaleDateString()}</span><Link href={`/projects/${project.id}`} className="inline-flex items-center gap-1 text-[12px] font-bold" style={{ color: "var(--brand)" }}>Open workspace <ChevronRight size={14} /></Link></div>

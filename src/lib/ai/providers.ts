@@ -96,7 +96,7 @@ function estimateCostCents(model: ModelDescriptor, inputTokens: number, outputTo
   return Math.max(1, Math.round(usd * 100));
 }
 
-async function resolveApiKey(userId: string, provider: ProviderId): Promise<string | null> {
+export async function resolveApiKey(userId: string, provider: ProviderId): Promise<string | null> {
   const [row] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, provider))).limit(1);
   if (row?.apiKeyEncrypted) {
     if (!row.isEnabled) return null;
@@ -143,6 +143,8 @@ export async function selectEligibleModels(userId: string, preference: string, t
     const info = status.availability.find((item) => item.provider === requested.provider);
     if (!info?.configured || !info.enabled) return { candidates: [], reason: `${requested.provider} is not configured or is disabled. Enable it in Settings.` };
     if (!paidAuthorized) return { candidates: [], reason: `Paid AI calls are blocked. Enable paid usage and set a monthly budget in Settings first.` };
+    const providerBudget = info.budgetCents || status.monthlyBudgetCents;
+    if (info.spentCents >= status.monthlyBudgetCents || info.spentCents >= providerBudget) return { candidates: [], reason: `${requested.provider} budget is exhausted (spent $${(info.spentCents / 100).toFixed(2)}). Raise the budget in Settings or choose another model.` };
     if (getCircuitState(requested.id).open) return { candidates: [], reason: `${requested.id} circuit breaker is temporarily open after repeated provider failures.` };
     const [specific] = MODEL_REGISTRY.filter((m) => m.provider === requested.provider);
     return { candidates: requested.id === specific.id ? [requested] : [requested, ...availableConfigured.filter((m) => m.provider !== requested.provider), local] };
@@ -170,7 +172,7 @@ export async function selectEligibleModels(userId: string, preference: string, t
   return { candidates: [...weighted, local] };
 }
 
-async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
   const baseUrl = (model.provider === "deepseek" ? process.env.NEXLY_DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1" : process.env.NEXLY_OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
   const tools = messages.some((m) => m.toolCalls) ? undefined : [
     ...toolDefs.map((tool) => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.parameters } })),
@@ -204,7 +206,7 @@ async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, mess
           const parsed = JSON.parse(payload);
           if (parsed.usage) usage = parsed.usage;
           const delta = parsed.choices?.[0]?.delta;
-          if (delta?.content) { content += delta.content; onDelta(delta.content); }
+          if (delta?.content) { content += delta.content; await onDelta(delta.content); }
           for (const call of delta?.tool_calls || []) {
             const current = toolCalls.get(call.index) || { id: call.id || `call_${call.index}`, name: "", arguments: "" };
             current.id = call.id || current.id;
@@ -225,7 +227,7 @@ async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, mess
   const data = await response.json();
   const choice = data.choices?.[0];
   const content = choice?.message?.content || "";
-  if (content && onDelta) onDelta(content);
+  if (content && onDelta) await onDelta(content);
   return {
     text: content,
     toolCalls: (choice?.message?.tool_calls || []).map((call: { id: string; function: { name: string; arguments: string } }) => ({ id: call.id, name: call.function.name, arguments: safeJsonParse(call.function.arguments) })),
@@ -234,7 +236,7 @@ async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, mess
   };
 }
 
-async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   const conversation = messages.filter((m) => m.role !== "system").map((m) => {
     if (m.role === "tool") return { role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: m.content }] };
@@ -271,7 +273,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
           if (event.type === "message_delta") outputTokens = event.usage?.output_tokens || 0;
           if (event.type === "content_block_start" && event.content_block?.type === "tool_use") calls.set(event.index, { id: event.content_block.id, name: event.content_block.name, json: "" });
           if (event.type === "content_block_delta") {
-            if (event.delta?.type === "text_delta") { content += event.delta.text; onDelta(event.delta.text); }
+            if (event.delta?.type === "text_delta") { content += event.delta.text; await onDelta(event.delta.text); }
             if (event.delta?.type === "input_json_delta" && calls.has(event.index)) calls.get(event.index)!.json += event.delta.partial_json || "";
           }
         } catch { /* partial chunk */ }
@@ -282,7 +284,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
   const data = await response.json();
   const contentBlocks = data.content || [];
   const text = contentBlocks.filter((b: { type: string }) => b.type === "text").map((b: { text: string }) => b.text).join("\n");
-  if (text && onDelta) onDelta(text);
+  if (text && onDelta) await onDelta(text);
   return {
     text,
     toolCalls: contentBlocks.filter((b: { type: string }) => b.type === "tool_use").map((b: { id: string; name: string; input: Record<string, unknown> }) => ({ id: b.id, name: b.name, arguments: b.input })),
@@ -291,7 +293,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
   };
 }
 
-async function callGemini(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+async function callGemini(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   const contents = messages.filter((m) => m.role !== "system").map((m) => {
     if (m.role === "tool") return { role: "user", parts: [{ functionResponse: { name: m.toolCalls?.[0]?.name || "tool", response: { output: m.content.slice(0, 12000) } } }] };
@@ -299,17 +301,56 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
     return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] };
   });
   const geminiBase = (process.env.NEXLY_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
-  const response = await fetch(`${geminiBase}/v1beta/models/${model.id}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+  const requestBody = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools: [{ functionDeclarations: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, parameters: { ...tool.parameters, type: "OBJECT" } })) }], generationConfig: { temperature: 0.2, maxOutputTokens: 4096 } });
+  const streamAction = onDelta ? ":streamGenerateContent?alt=sse" : ":generateContent";
+  const response = await fetch(`${geminiBase}/v1beta/models/${model.id}${streamAction}${streamAction.includes("?") ? "&" : "?"}key=${encodeURIComponent(apiKey)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools: [{ functionDeclarations: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, parameters: { ...tool.parameters, type: "OBJECT" } })) }], generationConfig: { temperature: 0.2, maxOutputTokens: 4096 } }),
+    body: requestBody,
     signal: AbortSignal.timeout(90_000),
   });
   if (!response.ok) throw new Error(`Gemini HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
+  if (onDelta && response.headers.get("content-type")?.includes("text/event-stream") && response.body) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let streamedText = "";
+    let inputTokens = 0;
+    let outputTokens = 0;
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const seenCalls = new Set<string>();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        try {
+          const chunk = JSON.parse(line.slice(5).trim());
+          if (chunk.usageMetadata) { inputTokens = chunk.usageMetadata.promptTokenCount || inputTokens; outputTokens = chunk.usageMetadata.candidatesTokenCount || outputTokens; }
+          for (const part of chunk.candidates?.[0]?.content?.parts || []) {
+            if (part.text) { streamedText += part.text; await onDelta(part.text); }
+            if (part.functionCall) {
+              const key = `${part.functionCall.name}:${JSON.stringify(part.functionCall.args || {})}`;
+              if (!seenCalls.has(key)) { seenCalls.add(key); calls.push({ name: part.functionCall.name, args: part.functionCall.args || {} }); }
+            }
+          }
+        } catch { /* partial SSE chunk */ }
+      }
+    }
+    return {
+      text: streamedText,
+      toolCalls: calls.map((c, i) => ({ id: `${c.name}-${i}`, name: c.name, arguments: c.args })),
+      inputTokens,
+      outputTokens,
+    };
+  }
   const data = await response.json();
   const parts = data.candidates?.[0]?.content?.parts || [];
   const text = parts.filter((p: { text?: string }) => p.text).map((p: { text: string }) => p.text).join("\n");
-  if (text && onDelta) onDelta(text);
+  if (text && onDelta) await onDelta(text);
   return {
     text,
     toolCalls: parts.filter((p: { functionCall?: { name: string; args: Record<string, unknown> } }) => p.functionCall).map((p: { functionCall: { name: string; args: Record<string, unknown> } }, i: number) => ({ id: p.functionCall.name + "-" + i, name: p.functionCall.name, arguments: p.functionCall.args || {} })),
@@ -322,7 +363,7 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   try { return JSON.parse(raw); } catch { return { raw }; }
 }
 
-export async function invokeModel(userId: string, projectId: string | null, model: ModelDescriptor, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS = [], onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+export async function invokeModel(userId: string, projectId: string | null, model: ModelDescriptor, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS = [], onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
   if (model.provider === "local") {
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content || "";
     return { text: lastUser, toolCalls: [], inputTokens: 0, outputTokens: 0 };

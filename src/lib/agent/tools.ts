@@ -104,7 +104,7 @@ export async function executeAgentTool(project: Project, name: string, args: Rec
         await db.update(projects).set({ lastBuildStatus: "success", previewVersion: result.previewVersion, knownIssues: [], updatedAt: new Date() }).where(eq(projects.id, project.id));
         project.previewVersion = result.previewVersion;
       }
-      return { ok: result.status === "success", output: `${result.output}\nDiagnostics: ${JSON.stringify(result.diagnostics)}` };
+      return { ok: result.status === "success", output: `${result.output}\nDiagnostics: ${JSON.stringify(result.diagnostics)}\nPreview stored: ${result.previewStored ? "yes" : "no"} (v${result.previewVersion})` };
     }
     case "create_checkpoint": {
       const checkpoint = await createCheckpoint(project.userId, project.id, String(args.label || "Agent checkpoint"), project.lastBuildStatus);

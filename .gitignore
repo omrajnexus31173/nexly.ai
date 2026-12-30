@@ -4,3 +4,7 @@ node_modules/
 .nexly-builds/
 *.log
 .env.local
+.nexly-pgdata/
+tsconfig.tsbuildinfo
+.env.supabase.local
+.nexly-storage/

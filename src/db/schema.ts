@@ -100,6 +100,7 @@ export const projects = pgTable(
     deploymentState: text("deployment_state").notNull().default("not_deployed"),
     deploymentUrl: text("deployment_url"),
     lastCommitSha: text("last_commit_sha"),
+    isPinned: boolean("is_pinned").default(false).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
@@ -133,12 +134,26 @@ export const projectFiles = pgTable(
   (table) => [uniqueIndex("project_files_project_path_idx").on(table.projectId, table.path)]
 );
 
+export const conversations = pgTable(
+  "conversations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    title: text("title").notNull().default("New conversation"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("conversations_project_updated_idx").on(table.projectId, table.updatedAt)]
+);
+
 export const projectMessages = pgTable(
   "project_messages",
   {
     id: uuid("id").defaultRandom().primaryKey(),
     projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
     userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id").references(() => conversations.id, { onDelete: "set null" }),
     role: text("role").notNull(),
     content: text("content").notNull(),
     mode: text("mode"),
@@ -180,6 +195,23 @@ export const projectCheckpoints = pgTable(
   (table) => [index("checkpoints_project_created_idx").on(table.projectId, table.createdAt)]
 );
 
+export const projectAssets = pgTable(
+  "project_assets",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    name: text("name").notNull(),
+    mime: text("mime").notNull(),
+    prompt: text("prompt"),
+    dataBase64: text("data_base64").notNull(),
+    sizeBytes: integer("size_bytes").default(0).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("assets_project_created_idx").on(table.projectId, table.createdAt)]
+);
+
 export const modelUsageLogs = pgTable(
   "model_usage_logs",
   {
@@ -219,3 +251,5 @@ export type ProjectInstruction = typeof projectInstructions.$inferSelect;
 export type ProjectMessage = typeof projectMessages.$inferSelect;
 export type ProjectBuild = typeof projectBuilds.$inferSelect;
 export type ProjectCheckpoint = typeof projectCheckpoints.$inferSelect;
+export type Conversation = typeof conversations.$inferSelect;
+export type ProjectAsset = typeof projectAssets.$inferSelect;

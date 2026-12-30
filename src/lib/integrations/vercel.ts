@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { integrations, projects } from "@/db/schema";
 import { getOwnedProject } from "@/lib/projects";
-import { decryptSecret, encryptSecret, recordAudit } from "@/lib/security";
+import { createOAuthState, decryptSecret, encryptSecret, recordAudit } from "@/lib/security";
 
 export async function getVercelIntegration(userId: string) {
   const [row] = await db.select().from(integrations).where(and(eq(integrations.userId, userId), eq(integrations.provider, "vercel"))).limit(1);
@@ -22,7 +22,7 @@ export function getVercelAuthorizeUrl(userId: string) {
   const { clientId } = vercelOauthConfig();
   if (!clientId) throw new Error("Vercel OAuth is not configured on this server. Connect using an access token in Settings.");
   const redirectUri = `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/api/integrations/vercel/callback`;
-  const state = Buffer.from(JSON.stringify({ userId, nonce: Math.random().toString(36).slice(2) })).toString("base64url");
+  const state = createOAuthState("vercel", userId);
   return `https://vercel.com/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}&scope=conversations list_deployments create_deployments create_projects read_write`;
 }
 

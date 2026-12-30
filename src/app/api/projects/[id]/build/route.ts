@@ -3,6 +3,10 @@ import { runProjectBuild, persistBuildResult } from "@/lib/agent/build";
 import { createCheckpoint, getOwnedProject } from "@/lib/projects";
 import { apiErrorResponse, rateLimit } from "@/lib/security";
 
+// Builds bundle with esbuild in-process; allow extended execution on serverless.
+export const maxDuration = 300;
+export const dynamic = "force-dynamic";
+
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireApiUser();

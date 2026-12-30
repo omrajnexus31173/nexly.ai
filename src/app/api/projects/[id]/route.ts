@@ -20,6 +20,7 @@ const updateSchema = z.object({
   description: z.string().trim().max(4000).optional(),
   approvePlan: z.boolean().optional(),
   status: z.string().max(40).optional(),
+  isPinned: z.boolean().optional(),
 });
 
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
@@ -33,6 +34,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (parsed.data.name) update.name = parsed.data.name;
     if (parsed.data.description !== undefined) update.description = parsed.data.description;
     if (parsed.data.status) update.status = parsed.data.status;
+    if (parsed.data.isPinned !== undefined) update.isPinned = parsed.data.isPinned;
     if (parsed.data.approvePlan) {
       update.plan = { ...(project.plan || {}), approved: true, approvedAt: new Date().toISOString() };
       update.status = "approved";

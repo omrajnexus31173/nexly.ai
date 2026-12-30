@@ -5,8 +5,19 @@ import { auditLogs } from "@/db/schema";
 const ALGORITHM = "aes-256-gcm";
 
 function encryptionKey(): Buffer {
-  const secret = process.env.SECRET_ENCRYPTION_KEY || process.env.SESSION_SECRET || process.env.DATABASE_URL || "nexly-local-dev-fallback";
-  return crypto.scryptSync(secret, "nexly-credential-vault-v1", 32);
+  const explicit = process.env.SECRET_ENCRYPTION_KEY || process.env.SESSION_SECRET;
+  if (explicit) return crypto.scryptSync(explicit, "nexly-credential-vault-v1", 32);
+  // Production must configure a real secret: deriving the vault key from a
+  // guessable fallback would make every stored credential decryptable from
+  // the public source code. Local development keeps a deterministic fallback
+  // so `next dev` works with zero config; data encrypted under it must never
+  // be promoted to production.
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "SECRET_ENCRYPTION_KEY (or SESSION_SECRET) must be configured in production to encrypt stored credentials. See .env.example."
+    );
+  }
+  return crypto.scryptSync("nexly-local-dev-fallback", "nexly-credential-vault-v1", 32);
 }
 
 export function encryptSecret(value: string): string {
@@ -31,6 +42,50 @@ export function sha256(value: string): string {
 
 export function generateToken(bytes = 32): string {
   return crypto.randomBytes(bytes).toString("base64url");
+}
+
+// Signed OAuth `state` for GitHub/Vercel account linking. The value is an
+// HMAC-SHA256 signature (keyed by the session secret) over a payload carrying
+// the initiating user id, a random nonce, and a 10-minute expiry. Because the
+// signature cannot be forged without the server secret, an attacker cannot
+// craft a state that links their provider account to a victim's NEXLY account
+// (login-CSRF protection) or replay a captured state later.
+function oauthStateKey(): Buffer {
+  const secret = process.env.SESSION_SECRET || process.env.SECRET_ENCRYPTION_KEY;
+  if (secret) return crypto.createHash("sha256").update(`nexly-oauth-state-v1:${secret}`).digest();
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "SESSION_SECRET (or SECRET_ENCRYPTION_KEY) must be configured in production for signed OAuth state. See .env.example."
+    );
+  }
+  return crypto.createHash("sha256").update("nexly-oauth-state-v1:nexly-local-dev-fallback").digest();
+}
+
+export function createOAuthState(provider: string, userId: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ userId, exp: Date.now() + 10 * 60_000, nonce: crypto.randomBytes(16).toString("base64url") }),
+    "utf8"
+  ).toString("base64url");
+  const signature = crypto.createHmac("sha256", oauthStateKey()).update(`${provider}.${payload}`).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+export function verifyOAuthState(provider: string, state: string | null): string | null {
+  if (!state) return null;
+  const dot = state.indexOf(".");
+  if (dot <= 0) return null;
+  const payload = state.slice(0, dot);
+  const signature = state.slice(dot + 1);
+  const expected = crypto.createHmac("sha256", oauthStateKey()).update(`${provider}.${payload}`).digest();
+  const actual = Buffer.from(signature, "base64url");
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { userId?: unknown; exp?: unknown };
+    if (typeof data.userId !== "string" || typeof data.exp !== "number" || Date.now() > data.exp) return null;
+    return data.userId;
+  } catch {
+    return null;
+  }
 }
 
 const FORBIDDEN_SEGMENTS = new Set(["node_modules", ".git", ".next", "dist", ".env", ".env.local", "secrets"]);
