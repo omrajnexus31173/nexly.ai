@@ -543,7 +543,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           ))}
           {!filteredConversations.length && <div className="px-2 py-1 text-[11.5px] nx-muted">No conversations yet — start a New Chat.</div>}
 
-          <div className="ws-nav-label mt-4">Rules & instructions ({activeInstructions} active)</div>
+          <div className="ws-nav-label mt-4" id="ws-rules">Rules & instructions ({activeInstructions} active)</div>
           <form onSubmit={addInstruction} className="space-y-2 px-1">
             <textarea className="nx-input nx-textarea" style={{ minHeight: 56, fontSize: 12, padding: 8 }} placeholder="e.g. Always keep the search bar visible; use indigo accents…" value={instructionText} onChange={(e) => setInstructionText(e.target.value)} aria-label="New project instruction" />
             <div className="flex items-center gap-2">
@@ -625,7 +625,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
 
         <div className="flex items-center justify-between border-b px-3 py-1.5 text-[11px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
           <span className="font-semibold">{activeInstructions} active rule{activeInstructions === 1 ? "" : "s"} applied to every session</span>
-          <button className="font-bold underline" style={{ color: "var(--brand)" }} onClick={() => { if (window.innerWidth <= 880) setMobileTab("nav"); }}>{window.innerWidth <= 880 ? "Manage rules" : "Rules live in the left panel"}</button>
+          <button className="font-bold underline" style={{ color: "var(--brand)" }} onClick={() => { setMobileTab("nav"); document.getElementById("ws-rules")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>Manage rules</button>
         </div>
 
         <div ref={chatScrollRef} className="ws-chat-scroll">

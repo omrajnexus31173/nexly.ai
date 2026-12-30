@@ -80,6 +80,13 @@ try {
   assert.ok(previewWelcome.text.includes("bundle") || previewWelcome.text.includes("function"));
   assert.ok(previewWelcome.text.length > 50_000, "compiled React preview should be substantial");
   pass("Welcome React project has real source files and compiled live preview");
+  const workspacePage = await req(`/projects/${welcomeId}`, { cookie: cookieA });
+  assert.equal(workspacePage.status, 200);
+  assert.match(workspacePage.text, /New Chat/);
+  assert.match(workspacePage.text, /Conversations/);
+  const dashboardPage = await req(`/dashboard`, { cookie: cookieA });
+  assert.equal(dashboardPage.status, 200);
+  pass("Workspace and dashboard pages server-render without errors");
 
   const forbiddenRead = await req(`/api/projects/${welcomeId}`, { cookie: cookieB });
   assert.equal(forbiddenRead.status, 404);
