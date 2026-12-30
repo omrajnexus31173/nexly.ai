@@ -83,7 +83,8 @@ try {
   const workspacePage = await req(`/projects/${welcomeId}`, { cookie: cookieA });
   assert.equal(workspacePage.status, 200);
   assert.match(workspacePage.text, /New Chat/);
-  assert.match(workspacePage.text, /Conversations/);
+  assert.match(workspacePage.text, /Chats/);
+  assert.match(workspacePage.text, /Plan &amp; Spec/);
   const dashboardPage = await req(`/dashboard`, { cookie: cookieA });
   assert.equal(dashboardPage.status, 200);
   pass("Workspace and dashboard pages server-render without errors");

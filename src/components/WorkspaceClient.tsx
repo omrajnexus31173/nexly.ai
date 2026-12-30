@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  ArrowLeft,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -34,15 +33,14 @@ import {
   Plus,
   RefreshCw,
   Rocket,
+  Search,
   RotateCcw,
   Save,
-  Search,
   Send,
   Settings,
   Smartphone,
   Sparkles,
   Square,
-  Terminal,
   Trash2,
   X,
   Zap,
@@ -103,8 +101,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [selectedPath, setSelectedPath] = useState(initialBundle.files[0]?.path || "");
   const [draftContent, setDraftContent] = useState(initialBundle.files[0]?.content || "");
   const [dirty, setDirty] = useState(false);
-  const [rightTab, setRightTab] = useState<"preview" | "code" | "files" | "terminal" | "changes" | "checks">("preview");
-  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat" | "files" | "nav" | "changes" | "checks">("chat");
+  const [rightTab, setRightTab] = useState<"preview" | "code" | "files">("preview");
+  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat" | "files">("chat");
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
   const [previewHtml, setPreviewHtml] = useState<string>("");
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -113,12 +111,11 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [panelWidths, setPanelWidths] = useState<{ left: number; right: number }>(() => {
     try {
       const raw = localStorage.getItem("nexly-ws-panels");
-      if (raw) { const p = JSON.parse(raw) as { left?: number; right?: number }; return { left: Math.min(400, Math.max(200, p.left ?? 268)), right: Math.min(900, Math.max(320, p.right ?? 512)) }; }
+      if (raw) { const p = JSON.parse(raw) as { left?: number; right?: number }; return { left: Math.min(560, Math.max(300, p.left ?? 400)), right: Math.min(900, Math.max(320, p.right ?? 512)) }; }
     } catch { /* ignore */ }
-    return { left: 268, right: 512 };
+    return { left: 400, right: 512 };
   });
   const [resizing, setResizing] = useState(false);
-  const [changeFileKey, setChangeFileKey] = useState<string | null>(null);
   const [preference, setPreference] = useState("auto");
   const [prompt, setPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
@@ -133,11 +130,12 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
   const [showPlan, setShowPlan] = useState(false);
   const [topMenuOpen, setTopMenuOpen] = useState(false);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [footMenuOpen, setFootMenuOpen] = useState(false);
+  const [projMenuOpen, setProjMenuOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [showEvents, setShowEvents] = useState(false);
-  const [navQuery, setNavQuery] = useState("");
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagDismissedId, setDiagDismissedId] = useState<string | null>(null);
+  const [chatsOpen, setChatsOpen] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [lastFailed, setLastFailed] = useState<{ prompt: string; mode: OperatingMode; attachments: ComposerAttachment[] } | null>(null);
@@ -202,6 +200,13 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   useEffect(() => { if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight; }, [bundle.messages.length, agentEvents.length, streamingText]);
 
   const latestBuild = bundle.builds[0];
+  const latestBuildFailed = latestBuild?.status === "failed";
+  const latestBuildId = latestBuild?.id;
+  const diagVisible = diagOpen || (latestBuildFailed && diagDismissedId !== latestBuildId);
+  function toggleDiag() {
+    if (diagVisible) { setDiagOpen(false); if (latestBuildFailed && latestBuildId) setDiagDismissedId(latestBuildId); }
+    else { setDiagDismissedId(null); setDiagOpen(true); }
+  }
 
   type ChangeRow = { key: string; path: string; kind: "modified" | "added" | "deleted" | "unchanged"; before: string; after: string; added: number; removed: number };
   const changesData = useMemo(() => {
@@ -228,27 +233,13 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     return { checkpoint, rows, changed, hasCheckpoint: Boolean(checkpoint) };
   }, [bundle.files, bundle.checkpoints]);
 
-  const checksSummary = useMemo(() => {
-    const runs = [...bundle.builds].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    const latest = runs[0];
-    const errors = (latest?.diagnostics ?? []).filter((d) => d.severity === "error").length;
-    const warnings = (latest?.diagnostics ?? []).filter((d) => d.severity === "warning").length;
-    const passed = runs.filter((r) => r.status === "success").length;
-    const failed = runs.filter((r) => r.status === "failed").length;
-    const lastPass = runs.find((r) => r.status === "success");
-    return { runs, latest, errors, warnings, passed, failed, lastPass };
-  }, [bundle.builds]);
-
-  function startPanelResize(side: "left" | "right") {
+  function startPanelResize() {
     return (e: React.PointerEvent) => {
       e.preventDefault();
       setResizing(true);
       const startX = e.clientX;
-      const start = panelWidths[side];
-      const move = (ev: PointerEvent) => {
-        if (side === "left") setPanelWidths((p) => ({ ...p, left: Math.min(400, Math.max(200, start + (ev.clientX - startX))) }));
-        else setPanelWidths((p) => ({ ...p, right: Math.min(900, Math.max(320, start - (ev.clientX - startX))) }));
-      };
+      const start = panelWidths.left;
+      const move = (ev: PointerEvent) => setPanelWidths((p) => ({ ...p, left: Math.min(560, Math.max(300, start + (ev.clientX - startX))) }));
       const up = () => {
         setResizing(false);
         window.removeEventListener("pointermove", move);
@@ -264,13 +255,13 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const specFeatures = Array.isArray(bundle.project.specification?.coreFeatures) ? bundle.project.specification.coreFeatures as string[] : [];
   const activeInstructions = bundle.instructions.filter((i) => i.isActive).length;
   const lineNumbers = draftContent.split("\n").map((_, i) => i + 1).join("\n");
-  const filteredProjects = allProjects.filter((p) => `${p.name} ${p.status}`.toLowerCase().includes(navQuery.toLowerCase()));
+  const filteredProjects = allProjects;
   const pinnedProjects = filteredProjects.filter((p) => p.isPinned);
-  const filteredConversations = sortedConversations.filter((c) => c.title.toLowerCase().includes(navQuery.toLowerCase()));
+  const filteredConversations = sortedConversations;
 
-  function openRight(tab: "preview" | "code" | "files" | "terminal" | "changes" | "checks") {
+  function openRight(tab: "preview" | "code" | "files") {
     setRightTab(tab);
-    if (tab === "preview" || tab === "code" || tab === "files" || tab === "changes" || tab === "checks") setMobileTab(tab);
+    setMobileTab(tab);
   }
 
   function selectFile(file: WorkspaceFile) {
@@ -317,7 +308,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   async function runBuild() {
     if (dirty) await saveCurrentFile(false);
     setBuilding(true);
-    openRight("terminal");
+    openRight("preview");
     try {
       const res = await fetch(`/api/projects/${bundle.project.id}/build`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ checkpoint: false }) });
       const data = await res.json();
@@ -524,9 +515,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     finally { setAssetBusy(null); }
   }
 
-  function selectMobileTab(tab: "preview" | "code" | "chat" | "files" | "nav" | "changes" | "checks") {
+  function selectMobileTab(tab: "preview" | "code" | "chat" | "files") {
     setMobileTab(tab);
-    if (tab === "preview" || tab === "code" || tab === "files" || tab === "changes" || tab === "checks") setRightTab(tab);
+    if (tab !== "chat") setRightTab(tab);
   }
 
   const activityEvents = agentEvents.filter((e) => e.type !== "final" && e.type !== "delta");
@@ -538,18 +529,44 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     fileGroups.set(group, [...(fileGroups.get(group) || []), file]);
   }
 
-  return <div className={`ws-shell ${resizing ? "resizing" : ""}`} style={{ ["--ws-left" as string]: `${panelWidths.left}px`, ["--ws-right" as string]: `${panelWidths.right}px` }}>
-    <header className="ws-topbar">
+  return <div className={`ws-shell ${resizing ? "resizing" : ""}`} style={{ ["--ws-left" as string]: `${panelWidths.left}px` }}>
+    <header className="ws-topbar ws-topbar-dark">
       <div className="flex min-w-0 items-center gap-2.5">
-        <Link href="/dashboard" className="nx-button sm ghost" style={{ padding: 6 }} title="Dashboard"><ArrowLeft size={16} /></Link>
-        <span className="hidden text-[12px] sm:inline" style={{ color: "var(--border)" }}>/</span>
-        <strong className="truncate text-[13.5px]">{bundle.project.name}</strong>
-        <span className={`nx-pill hidden md:inline-flex ${bundle.project.lastBuildStatus === "success" ? "success" : bundle.project.lastBuildStatus === "failed" ? "error" : "warning"}`}>{bundle.project.lastBuildStatus === "success" ? `Built v${bundle.project.previewVersion}` : bundle.project.lastBuildStatus === "failed" ? "Build issue" : "Draft"}</span>
+        <Brand compact href="/dashboard" />
+        <span className="hidden h-5 w-px sm:block" style={{ background: "rgba(255,255,255,.14)" }} aria-hidden="true" />
+        <div className="ws-menu-wrap">
+          <button className="nx-button sm" onClick={() => setProjMenuOpen((v) => !v)} aria-expanded={projMenuOpen} aria-haspopup="menu" title="Switch project">
+            <span className="max-w-[104px] truncate sm:max-w-[170px]">{bundle.project.name}</span><ChevronDown size={13} />
+          </button>
+          {projMenuOpen && <>
+            <button className="ws-menu-backdrop" onClick={() => setProjMenuOpen(false)} aria-label="Close project menu" />
+            <div className="ws-menu" style={{ left: 0, right: "auto", minWidth: 248, maxHeight: 392, overflowY: "auto" }} role="menu">
+              <div className="ws-menu-label">Projects</div>
+              {pinnedProjects.map((proj) => (
+                <div key={proj.id} className="ws-menu-item" style={{ cursor: "default" }}>
+                  <Pin size={12} className="shrink-0" style={{ color: "var(--brand)" }} />
+                  <Link href={`/projects/${proj.id}`} className="min-w-0 flex-1 truncate" onClick={() => setProjMenuOpen(false)}>{proj.name}</Link>
+                  <button onClick={() => togglePin(proj.id, false)} title="Unpin" aria-label={`Unpin ${proj.name}`} className="ws-nav-mini"><X size={12} /></button>
+                </div>
+              ))}
+              {filteredProjects.filter((proj) => !proj.isPinned).map((proj) => (
+                <div key={proj.id} className="ws-menu-item" style={{ cursor: "default" }}>
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${proj.lastBuildStatus === "success" ? "bg-emerald-500" : proj.lastBuildStatus === "failed" ? "bg-rose-500" : "bg-amber-400"}`} />
+                  <Link href={`/projects/${proj.id}`} className="min-w-0 flex-1 truncate" onClick={() => setProjMenuOpen(false)}>{proj.name}</Link>
+                  <button onClick={() => togglePin(proj.id, true)} title="Pin project" aria-label={`Pin ${proj.name}`} className="ws-nav-mini"><Pin size={12} /></button>
+                </div>
+              ))}
+              {!filteredProjects.length && <div className="ws-menu-item" style={{ cursor: "default" }}>No projects yet.</div>}
+              <Link className="ws-menu-item" href="/projects/new" onClick={() => setProjMenuOpen(false)} style={{ color: "var(--brand)", fontWeight: 700 }}><Plus size={13} /> New project</Link>
+            </div>
+          </>}
+        </div>
+        <button className={`nx-pill hidden md:inline-flex ${bundle.project.lastBuildStatus === "success" ? "success" : bundle.project.lastBuildStatus === "failed" ? "error" : "warning"}`} onClick={toggleDiag} title="Build diagnostics">{bundle.project.lastBuildStatus === "success" ? `Built v${bundle.project.previewVersion}` : bundle.project.lastBuildStatus === "failed" ? "Build issue — view" : "Draft"}</button>
       </div>
       <div className="flex items-center gap-1.5">
         <button className="nx-button sm" onClick={() => setModal("checkpoints")} title="Checkpoints & recovery history"><History size={14} /> <span className="hidden xl:inline">History</span></button>
         <button className="nx-button sm" onClick={runBuild} disabled={building}><Play size={13} /> <span className="ws-hide-mobile">{building ? "Building" : "Build"}</span></button>
-        <button className="nx-button sm" onClick={() => setModal("deploy")} title="Deploy with Vercel"><Rocket size={14} /> <span className="ws-hide-mobile">{bundle.project.deploymentUrl ? "Live" : "Deploy"}</span></button>
+        <button className="nx-button sm primary" onClick={() => setModal("deploy")} title="Deploy with Vercel"><Rocket size={14} /> <span className="ws-hide-mobile">{bundle.project.deploymentUrl ? "Live" : "Deploy"}</span></button>
         <Link href="/settings" className="nx-button sm ghost" title="Settings"><Settings size={15} /></Link>
         <div className="ws-menu-wrap">
           <button className="nx-button sm ghost" style={{ padding: "7px 8px" }} onClick={() => setTopMenuOpen((v) => !v)} title="More actions" aria-label="More actions" aria-expanded={topMenuOpen}><MoreHorizontal size={16} /></button>
@@ -558,6 +575,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             <div className="ws-menu" role="menu">
               <button className="ws-menu-item" role="menuitem" onClick={() => { setTopMenuOpen(false); setModal("github"); }}><GitBranch size={13} /> {bundle.project.repositoryFullName ? "GitHub · Synced" : "GitHub sync"}</button>
               <a className="ws-menu-item" role="menuitem" href={`/api/projects/${bundle.project.id}/download`} onClick={() => setTopMenuOpen(false)}><Download size={13} /> Download project (.zip)</a>
+              <button className="ws-menu-item" role="menuitem" onClick={logout}><LogOut size={13} /> Sign out</button>
               <div className="ws-menu-item" style={{ justifyContent: "space-between" }}><span>Theme</span><ThemeToggle /></div>
             </div>
           </>}
@@ -566,7 +584,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     </header>
 
     <div className="ws-mobile-tabs">
-      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"], ["nav", Layers, "Menu"]] as const).map(([id, Icon, label]) => (
+      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"]] as const).map(([id, Icon, label]) => (
         <button key={id} onClick={() => selectMobileTab(id)} className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[11.5px] font-bold" style={{ color: mobileTab === id ? "var(--brand)" : "var(--muted)", borderBottom: mobileTab === id ? "2px solid var(--brand)" : "2px solid transparent" }} aria-label={label}>
           <Icon size={14} /><span className="ws-hide-mobile">{label}</span>
         </button>
@@ -574,140 +592,63 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     </div>
 
     <div className="ws-main" data-mobile-view={mobileTab}>
-      {/* ── LEFT: navigation, projects, conversations, rules, account ── */}
-      <aside className="ws-left ws-nav">
-        <div className="ws-nav-head">
-          <Brand compact href="/dashboard" />
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <button className="nx-button primary sm justify-center" onClick={newChat}><Plus size={14} /> New Chat</button>
-            <Link href="/projects/new" className="nx-button sm justify-center"><Plus size={14} /> New Project</Link>
-          </div>
-          <div className="relative mt-2.5">
-            <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 nx-muted" />
-            <input className="nx-input" style={{ paddingLeft: 30, fontSize: 12, paddingTop: 8, paddingBottom: 8 }} placeholder="Search projects & chats…" value={navQuery} onChange={(e) => setNavQuery(e.target.value)} aria-label="Search projects and conversations" />
-          </div>
-        </div>
-
-        <div className="ws-nav-scroll">
-          {pinnedProjects.length > 0 && <>
-            <div className="ws-nav-label">Pinned</div>
-            {pinnedProjects.map((p) => (
-              <div key={p.id} className={`ws-nav-row ${p.id === bundle.project.id ? "active" : ""}`}>
-                <Link href={`/projects/${p.id}`} className="flex min-w-0 flex-1 items-center gap-2">
-                  <Pin size={12} className="shrink-0" style={{ color: "var(--brand)" }} />
-                  <span className="truncate">{p.name}</span>
-                </Link>
-                <button onClick={() => togglePin(p.id, false)} title="Unpin" aria-label={`Unpin ${p.name}`} className="ws-nav-mini"><X size={12} /></button>
-              </div>
-            ))}
-          </>}
-
-          <div className="ws-nav-label">Projects</div>
-          {filteredProjects.filter((p) => !p.isPinned).map((p) => (
-            <div key={p.id} className={`ws-nav-row ${p.id === bundle.project.id ? "active" : ""}`}>
-              <Link href={`/projects/${p.id}`} className="flex min-w-0 flex-1 items-center gap-2">
-                <span className={`h-2 w-2 shrink-0 rounded-full ${p.lastBuildStatus === "success" ? "bg-emerald-500" : p.lastBuildStatus === "failed" ? "bg-rose-500" : "bg-amber-400"}`} />
-                <span className="truncate">{p.name}</span>
-              </Link>
-              <button onClick={() => togglePin(p.id, true)} title="Pin project" aria-label={`Pin ${p.name}`} className="ws-nav-mini"><Pin size={12} /></button>
-            </div>
-          ))}
-          {!filteredProjects.length && <div className="px-2 py-1 text-[11.5px] nx-muted">No projects match “{navQuery}”.</div>}
-
-          <div className="ws-nav-label mt-3">Conversations · this project</div>
-          {filteredConversations.map((c) => (
-            <div key={c.id} className={`ws-nav-row ${c.id === activeConversationId ? "active" : ""}`}>
-              <button onClick={() => { setActiveConversationId(c.id); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-                <MessageSquare size={13} className="shrink-0" />
-                <span className="min-w-0">
-                  <span className="block truncate text-[12px] font-semibold">{c.title}</span>
-                  <span className="block text-[10px] nx-muted">{new Date(c.updatedAt).toLocaleDateString()} · {new Date(c.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-                </span>
-              </button>
-              <button onClick={() => renameConversation(c)} title="Rename" aria-label={`Rename ${c.title}`} className="ws-nav-mini"><FileText size={12} /></button>
-              <button onClick={() => deleteConversation(c)} title="Delete conversation" aria-label={`Delete ${c.title}`} className="ws-nav-mini"><Trash2 size={12} /></button>
-            </div>
-          ))}
-          {!filteredConversations.length && <div className="px-2 py-1 text-[11.5px] nx-muted">No conversations yet — start a New Chat.</div>}
-
-          <button type="button" id="ws-rules" className="ws-nav-label mt-3 flex w-full items-center gap-1" onClick={() => setRulesOpen((v) => !v)} aria-expanded={rulesOpen}>
-            <span className="flex-1 text-left">Rules & instructions ({activeInstructions} active)</span>
-            <ChevronRight size={12} className={`transition-transform ${rulesOpen ? "rotate-90" : ""}`} />
-          </button>
-          {rulesOpen && <>
-          <form onSubmit={addInstruction} className="space-y-2 px-1">
-            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, fontSize: 12, padding: 8 }} placeholder="e.g. Always keep the search bar visible; use indigo accents…" value={instructionText} onChange={(e) => setInstructionText(e.target.value)} aria-label="New project instruction" />
-            <div className="flex items-center gap-2">
-              <select className="nx-input" style={{ fontSize: 11.5, padding: "6px 8px", width: 130 }} value={instructionCategory} onChange={(e) => setInstructionCategory(e.target.value)} aria-label="Instruction category">
-                <option value="requirement">Requirement</option><option value="design">Design</option><option value="architecture">Architecture</option><option value="guardrail">Guardrail</option>
-              </select>
-              <button className="nx-button sm primary flex-1 justify-center" disabled={instructionText.trim().length < 4}>Save rule</button>
-            </div>
-          </form>
-          <div className="mt-2 space-y-1.5 px-1">
-            {bundle.instructions.map((item) => (
-              <div key={item.id} className={`rounded-lg border p-2 text-[11.5px] leading-snug ${item.isActive ? "" : "opacity-55"}`} style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                <div>{item.content}</div>
-                <div className="mt-1.5 flex items-center gap-2 text-[10px] font-bold">
-                  <button onClick={() => toggleInstruction(item)} className="underline" style={{ color: "var(--brand)" }}>{item.isActive ? "Active — disable" : "Disabled — enable"}</button>
-                  <span className="nx-muted">{item.category}</span>
-                  <button onClick={() => removeInstruction(item.id)} className="ml-auto text-red-500 underline">Remove</button>
-                </div>
-              </div>
-            ))}
-            {!bundle.instructions.length && <p className="px-1 text-[11.5px] nx-muted">No rules yet. Rules persist across sessions and model switches.</p>}
-          </div>
-          </>}
-
-          <div className="ws-nav-label mt-3">Activity</div>
-          <button className="ws-nav-row" onClick={() => setModal("checkpoints")}><History size={13} /> <span className="flex-1 text-left">Checkpoints & recovery</span></button>
-          {bundle.builds.slice(0, 1).map((b) => (
-            <button key={b.id} className="ws-nav-row" onClick={() => openRight("terminal")}>
-              <span className={`h-2 w-2 rounded-full ${b.status === "success" ? "bg-emerald-500" : "bg-rose-500"}`} />
-              <span className="flex-1 text-left">Build {b.status} · v{b.previewVersion}</span>
-              <span className="text-[10px] nx-muted">{new Date(b.createdAt).toLocaleDateString()}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="ws-nav-foot">
-          <div className="flex items-center gap-2 px-1">
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[11.5px] font-semibold" title={currentUser.email}>{currentUser.name}</div>
-              <div className="truncate text-[10.5px] nx-muted" title={currentUser.email}>{currentUser.email}</div>
-            </div>
-            <div className="ws-menu-wrap">
-              <button className="nx-button sm ghost" style={{ padding: 6 }} onClick={() => setFootMenuOpen((v) => !v)} title="Account & integrations" aria-label="Account and integrations menu" aria-expanded={footMenuOpen}><MoreHorizontal size={15} /></button>
-              {footMenuOpen && <>
-                <button className="ws-menu-backdrop" onClick={() => setFootMenuOpen(false)} aria-label="Close menu" />
-                <div className="ws-menu up" role="menu">
-                  <button className="ws-menu-item" role="menuitem" onClick={() => { setFootMenuOpen(false); setModal("github"); }}><GitBranch size={13} style={{ color: integrations.github ? "var(--mint)" : "var(--muted)" }} /> GitHub {integrations.github ? "· connected" : "· not connected"}</button>
-                  <button className="ws-menu-item" role="menuitem" onClick={() => { setFootMenuOpen(false); setModal("deploy"); }}><Rocket size={13} style={{ color: integrations.vercel ? "var(--mint)" : "var(--muted)" }} /> Vercel {integrations.vercel ? "· connected" : "· not connected"}</button>
-                  <Link className="ws-menu-item" role="menuitem" href="/settings" onClick={() => setFootMenuOpen(false)}><Settings size={13} /> Settings</Link>
-                  <button className="ws-menu-item" role="menuitem" onClick={logout}><LogOut size={13} /> Sign out</button>
-                </div>
-              </>}
-            </div>
-          </div>
-        </div>
-      </aside>
-
       {/* ── CENTER: AI conversation ── */}
-      <div className="ws-divider" aria-hidden="true" role="separator" onPointerDown={startPanelResize("left")} />
-      <section className="ws-center ws-chat-panel">
+      <div className="ws-divider" aria-hidden="true" role="separator" onPointerDown={startPanelResize()} />
+      <section className="ws-center ws-chat-panel ws-chat-dark">
         <div className="ws-chat-head">
-          <div className="min-w-0">
-            <div className="truncate text-[13px] font-bold">{activeConversation?.title || bundle.project.name}</div>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <button className="nx-button primary sm" onClick={newChat}><Plus size={13} /> New Chat</button>
+            <button className={`nx-button sm chat-ghost ${chatsOpen ? "chat-ghost-active" : ""}`} onClick={() => setChatsOpen((v) => !v)} aria-expanded={chatsOpen}><MessageSquare size={13} /> Chats</button>
+            <button className={`nx-button sm chat-ghost ${rulesOpen ? "chat-ghost-active" : ""}`} onClick={() => setRulesOpen((v) => !v)} aria-expanded={rulesOpen}>Rules{activeInstructions ? ` (${activeInstructions})` : ""}</button>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1" role="tablist" aria-label="Agent mode">
-              {(["plan", "build", "chat"] as OperatingMode[]).map((item) => (
-                <button key={item} onClick={() => setMode(item)} aria-pressed={mode === item} className="rounded-lg px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wide transition" style={{ background: mode === item ? "var(--brand)" : "var(--surface)", color: mode === item ? "#fff" : "var(--muted)", border: `1px solid ${mode === item ? "var(--brand)" : "var(--border)"}` }}>{item}</button>
-              ))}
-            </div>
-            <button className="nx-button sm" onClick={() => setShowPlan((v) => !v)}><Layers size={13} /> Plan & Spec</button>
-          </div>
+          <button className="nx-button sm chat-ghost" onClick={() => setShowPlan((v) => !v)} title="Specification and roadmap"><Layers size={13} /> <span className="hidden xl:inline">Plan & Spec</span></button>
         </div>
+
+        {chatsOpen && (
+          <div className="ws-side-section">
+            <div className="ws-side-label">Chats · this project</div>
+            {filteredConversations.map((c) => (
+              <div key={c.id} className={`ws-chat-row ${c.id === activeConversationId ? "active" : ""}`}>
+                <button onClick={() => { setActiveConversationId(c.id); setAgentEvents([]); setStreamingText(""); setChatsOpen(false); if (window.innerWidth <= 880) setMobileTab("chat"); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                  <MessageSquare size={13} className="shrink-0" />
+                  <span className="min-w-0 flex-1 truncate text-[12px] font-semibold">{c.title}</span>
+                  <span className="text-[10px] opacity-60">{new Date(c.updatedAt).toLocaleDateString()}</span>
+                </button>
+                <button onClick={() => renameConversation(c)} title="Rename" aria-label={`Rename ${c.title}`} className="ws-nav-mini"><FileText size={12} /></button>
+                <button onClick={() => deleteConversation(c)} title="Delete conversation" aria-label={`Delete ${c.title}`} className="ws-nav-mini"><Trash2 size={12} /></button>
+              </div>
+            ))}
+            {!filteredConversations.length && <div className="px-2 py-1 text-[11.5px] opacity-70">No conversations yet — start a New Chat.</div>}
+          </div>
+        )}
+
+        {rulesOpen && (
+          <div className="ws-side-section">
+            <div className="ws-side-label" id="ws-rules">Rules &amp; instructions ({activeInstructions} active)</div>
+            <form onSubmit={addInstruction} className="space-y-2 px-1">
+              <textarea className="nx-input nx-textarea" style={{ minHeight: 52, fontSize: 12, padding: 8 }} placeholder="e.g. Always keep the search bar visible; use indigo accents…" value={instructionText} onChange={(e) => setInstructionText(e.target.value)} aria-label="New project instruction" />
+              <div className="flex items-center gap-2">
+                <select className="nx-input" style={{ fontSize: 11.5, padding: "6px 8px", width: 130 }} value={instructionCategory} onChange={(e) => setInstructionCategory(e.target.value)} aria-label="Instruction category">
+                  <option value="requirement">Requirement</option><option value="design">Design</option><option value="architecture">Architecture</option><option value="guardrail">Guardrail</option>
+                </select>
+                <button className="nx-button sm primary flex-1 justify-center" disabled={instructionText.trim().length < 4}>Save rule</button>
+              </div>
+            </form>
+            <div className="mt-2 space-y-1.5 px-1">
+              {bundle.instructions.map((item) => (
+                <div key={item.id} className={`rounded-lg border p-2 text-[11.5px] leading-snug ${item.isActive ? "" : "opacity-55"}`} style={{ borderColor: "rgba(255,255,255,.12)", background: "rgba(255,255,255,.05)" }}>
+                  <div>{item.content}</div>
+                  <div className="mt-1.5 flex items-center gap-2 text-[10px] font-bold">
+                    <button onClick={() => toggleInstruction(item)} className="underline" style={{ color: "var(--brand)" }}>{item.isActive ? "Active — disable" : "Disabled — enable"}</button>
+                    <span className="opacity-70">{item.category}</span>
+                    <button onClick={() => removeInstruction(item.id)} className="ml-auto text-red-400 underline">Remove</button>
+                  </div>
+                </div>
+              ))}
+              {!bundle.instructions.length && <p className="px-1 text-[11.5px] opacity-70">No rules yet. Rules persist across sessions and model switches.</p>}
+            </div>
+          </div>
+        )}
 
         {showPlan && (
           <div className="ws-plan-overlay">
@@ -719,11 +660,12 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             <div className="mt-3 text-[12px] font-bold">Core capabilities</div>
             <ul className="mt-1 space-y-1 text-[12px] nx-muted">{specFeatures.map((f, i) => <li key={i}>• {f}</li>)}</ul>
             <div className="mt-3 text-[12px] font-bold">Development roadmap</div>
-            <div className="mt-1.5 space-y-2">{planSteps.map((step) => <div key={step.phase} className="rounded-xl border p-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><div className="text-[12px] font-bold">{step.phase}. {step.title}</div><div className="nx-muted mt-0.5 text-[11px]">{step.details}</div></div>)}</div>
+            <div className="mt-1.5 space-y-2">{planSteps.map((step) => <div key={step.phase} className="rounded-xl border p-2.5" style={{ borderColor: "rgba(255,255,255,.10)", background: "rgba(255,255,255,.05)" }}><div className="text-[12px] font-bold">{step.phase}. {step.title}</div><div className="nx-muted mt-0.5 text-[11px]">{step.details}</div></div>)}</div>
             {!bundle.files.length && <button className="nx-button primary mt-3 w-full justify-center" onClick={approvePlanAndBuild}><CheckCircle2 size={14} /> Approve plan & start build</button>}
           </div>
         )}
 
+        <div className="truncate px-4 pt-3 text-[12.5px] font-bold" title={activeConversation?.title || bundle.project.name}>{activeConversation?.title || bundle.project.name}</div>
         <div ref={chatScrollRef} className="ws-chat-scroll">
           {!visibleMessages.length && !agentBusy && (
             <div className="mx-auto mt-10 max-w-md text-center">
@@ -731,7 +673,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               <h3 className="mt-3 text-[15px] font-bold">Describe what to build or change</h3>
               <p className="nx-muted mt-1 text-[12.5px] leading-relaxed">Try: “Build me a complete ecommerce website with authentication, product management, payments and an admin dashboard.” NEXLY plans, writes real files, builds, and shows the live result on the right.</p>
               <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                {quickPrompts.map((qp) => <button key={qp} onClick={() => sendAgent(qp)} className="rounded-full border px-2.5 py-1 text-[11px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>{qp}</button>)}
+                {quickPrompts.map((qp) => <button key={qp} onClick={() => sendAgent(qp)} className="rounded-full border px-2.5 py-1 text-[11px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "rgba(255,255,255,.14)", background: "rgba(255,255,255,.06)", color: "#d7d7e2" }}>{qp}</button>)}
               </div>
             </div>
           )}
@@ -767,7 +709,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             </div>
           )}
           {!agentBusy && lastFailed && (
-            <div className="flex items-center gap-2 rounded-xl border px-3 py-2 text-[12px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+            <div className="flex items-center gap-2 rounded-xl border px-3 py-2 text-[12px]" style={{ borderColor: "rgba(255,255,255,.12)", background: "rgba(255,255,255,.05)" }}>
               <span className="flex-1">Last session stopped before finishing.</span>
               <button className="nx-button sm primary" onClick={() => sendAgent(undefined, lastFailed)}><RotateCcw size={13} /> Retry last request</button>
             </div>
@@ -775,8 +717,13 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         </div>
 
         <div className="ws-chat-composer">
+          <div className="flex items-center gap-1" role="tablist" aria-label="Agent mode">
+            {(["plan", "build", "chat"] as OperatingMode[]).map((item) => (
+              <button key={item} onClick={() => setMode(item)} aria-pressed={mode === item} className="rounded-lg px-2.5 py-1.5 text-[10.5px] font-bold uppercase tracking-wide transition" style={{ background: mode === item ? "var(--brand)" : "rgba(255,255,255,.06)", color: mode === item ? "#fff" : "#a9a9b8", border: `1px solid ${mode === item ? "var(--brand)" : "rgba(255,255,255,.10)"}` }}>{item}</button>
+            ))}
+          </div>
           <div className="flex flex-wrap gap-1.5">
-            {quickPrompts.map((qp) => <button key={qp} disabled={agentBusy} onClick={() => sendAgent(qp)} className="rounded-full border px-2 py-1 text-[10.5px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>{qp}</button>)}
+            {quickPrompts.map((qp) => <button key={qp} disabled={agentBusy} onClick={() => sendAgent(qp)} className="rounded-full border px-2 py-1 text-[10.5px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "rgba(255,255,255,.14)", background: "rgba(255,255,255,.06)", color: "#d7d7e2" }}>{qp}</button>)}
           </div>
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
@@ -795,7 +742,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           </div>
           <div className="flex flex-wrap items-center gap-2 text-[10.5px] nx-muted">
             <label className="flex items-center gap-1.5">Model
-              <select className="rounded-lg border px-2 py-1 text-[11.5px] font-semibold" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--ink)" }} value={preference} onChange={(e) => setPreference(e.target.value)} aria-label="Model preference">
+              <select className="rounded-lg border px-2 py-1 text-[11.5px] font-semibold" style={{ borderColor: "rgba(255,255,255,.14)" }} value={preference} onChange={(e) => setPreference(e.target.value)} aria-label="Model preference">
                 <option value="auto">Auto route</option><option value="local">Local Architect (free)</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="deepseek">DeepSeek</option>
               </select>
             </label>
@@ -806,41 +753,27 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       </section>
 
       {/* ── RIGHT: Preview / Code / Files / Terminal ── */}
-      <div className="ws-divider" aria-hidden="true" role="separator" onPointerDown={startPanelResize("right")} />
       <aside className="ws-right ws-side">
-        <div className="ws-panel-tabs" role="tablist" aria-label="Project output">
-          <button className={`ws-panel-tab ${rightTab === "preview" ? "active" : ""}`} onClick={() => openRight("preview")}><Eye size={13} /> Preview</button>
-          <button className={`ws-panel-tab ${rightTab === "code" ? "active" : ""}`} onClick={() => openRight("code")}><Code2 size={13} /> Code</button>
-          <button className={`ws-panel-tab ${rightTab === "files" ? "active" : ""}`} onClick={() => openRight("files")}><FolderTree size={13} /> Files{lastChangedPaths.length ? ` (${lastChangedPaths.length} changed)` : ""}</button>
-          <button className={`ws-panel-tab ${rightTab === "terminal" ? "active" : ""}`} onClick={() => openRight("terminal")}><Terminal size={13} /> Terminal{latestBuild ? <span className={latestBuild.status === "success" ? "text-emerald-500" : "text-rose-500"}> ●</span> : null}</button>
-          <div className="ws-menu-wrap">
-            <button className={`ws-panel-tab ${rightTab === "changes" || rightTab === "checks" ? "active" : ""}`} onClick={() => setMoreMenuOpen((v) => !v)} aria-expanded={moreMenuOpen} aria-haspopup="menu">
-              {rightTab === "changes" ? <><FileDiff size={13} /> Changes</> : rightTab === "checks" ? <><ListChecks size={13} /> Checks</> : <><MoreHorizontal size={13} /> More</>}
-              <ChevronDown size={11} />
-              {rightTab !== "changes" && rightTab !== "checks" && changesData.changed.length > 0 ? <span className="text-amber-500" title={`${changesData.changed.length} changed file(s)`}>•</span> : null}
-            </button>
+        <div className="ws-right-toolbar">
+          <div className="ws-seg" role="tablist" aria-label="Workspace view">
+            <button className={rightTab === "preview" ? "active" : ""} onClick={() => openRight("preview")} role="tab" aria-selected={rightTab === "preview"}><Eye size={13} /> Preview</button>
+            <button className={rightTab === "code" ? "active" : ""} onClick={() => openRight("code")} role="tab" aria-selected={rightTab === "code"}><Code2 size={13} /> Code</button>
+            <button className={rightTab === "files" ? "active" : ""} onClick={() => openRight("files")} role="tab" aria-selected={rightTab === "files"}><FolderTree size={13} /> Files{lastChangedPaths.length ? <span className="nx-pill warning" style={{ padding: "0 6px", fontSize: 9.5 }}>{lastChangedPaths.length}</span> : null}</button>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {rightTab === "preview" && <>
+              <button className={`nx-button sm ${viewport === "desktop" ? "primary" : ""}`} onClick={() => setViewport("desktop")} title="Desktop preview" aria-label="Desktop preview"><Monitor size={13} /></button>
+              <button className={`nx-button sm ${viewport === "mobile" ? "primary" : ""}`} onClick={() => setViewport("mobile")} title="Mobile preview" aria-label="Mobile preview"><Smartphone size={13} /></button>
+              <button className="nx-button sm" onClick={() => { setPreviewNonce((n) => n + 1); loadPreview(); }} title="Refresh preview" disabled={previewLoading} aria-label="Refresh preview">{previewLoading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}</button>
+              <a href={`/api/preview/${bundle.project.id}`} target="_blank" rel="noreferrer" className="nx-button sm" title="Open preview in a new tab" aria-label="Open preview in a new tab"><ExternalLink size={13} /></a>
+            </>}
+            <button className="nx-button sm" onClick={runBuild} disabled={building} title="Run build"><Play size={13} /> <span className="ws-hide-mobile">{building ? "Building" : "Build"}</span></button>
+            {latestBuild && <button className={`nx-pill ws-hide-mobile ${latestBuild.status === "success" ? "success" : "error"}`} onClick={toggleDiag} title="Build diagnostics">{latestBuild.status} · v{latestBuild.previewVersion}</button>}
           </div>
         </div>
 
-        {moreMenuOpen && <>
-          <button className="ws-menu-backdrop" onClick={() => setMoreMenuOpen(false)} aria-label="Close menu" />
-          <div className="ws-menu" style={{ top: 46, right: 8, minWidth: 176 }} role="menu">
-            <button className="ws-menu-item" role="menuitem" onClick={() => { setMoreMenuOpen(false); openRight("changes"); }}><FileDiff size={13} /> Changes{changesData.changed.length ? <span className="nx-pill warning" style={{ padding: "0 6px", fontSize: 10, marginLeft: "auto" }}>{changesData.changed.length}</span> : null}</button>
-            <button className="ws-menu-item" role="menuitem" onClick={() => { setMoreMenuOpen(false); openRight("checks"); }}><ListChecks size={13} /> Checks{checksSummary.latest ? <span className={checksSummary.latest.status === "success" ? "text-emerald-500" : "text-rose-500"} style={{ marginLeft: "auto" }}>●</span> : null}</button>
-          </div>
-        </>}
-
         {rightTab === "preview" && (
           <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center justify-between gap-2 border-b px-3 py-2" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-              <div className="flex items-center gap-1" aria-label="Preview viewport">
-                <button className={`nx-button sm ${viewport === "desktop" ? "primary" : ""}`} onClick={() => setViewport("desktop")} title="Desktop preview"><Monitor size={13} /></button>
-                <button className={`nx-button sm ${viewport === "mobile" ? "primary" : ""}`} onClick={() => setViewport("mobile")} title="Mobile preview"><Smartphone size={13} /></button>
-                <button className="nx-button sm" onClick={() => { setPreviewNonce((n) => n + 1); loadPreview(); }} title="Refresh preview" disabled={previewLoading}>{previewLoading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}</button>
-                <a href={`/api/preview/${bundle.project.id}`} target="_blank" rel="noreferrer" className="nx-button sm" title="Open preview in a new tab"><ExternalLink size={13} /></a>
-              </div>
-              <span className={`nx-pill ${latestBuild?.status === "success" ? "success" : latestBuild?.status === "failed" ? "error" : "warning"}`}>{latestBuild ? `${latestBuild.status} · v${latestBuild.previewVersion}` : "not built"}</span>
-            </div>
             <div className="ws-preview-wrap">
               {!bundle.files.length ? (
                 <div className="flex flex-1 items-center justify-center text-center">
@@ -956,155 +889,35 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           </div>
         )}
 
-        {rightTab === "terminal" && (
-          <div className="ws-terminal-tab">
-            <div className="flex items-center justify-between px-3 py-2 text-[11px] font-bold text-slate-300">
-              <span className="inline-flex items-center gap-2"><Terminal size={13} /> Build output {latestBuild && <span className={latestBuild.status === "success" ? "text-emerald-400" : "text-rose-400"}>({latestBuild.status} · {latestBuild.durationMs}ms)</span>}</span>
-              <button className="nx-button sm primary" onClick={runBuild} disabled={building}>{building ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />} Run build</button>
-            </div>
-            <div className="ws-terminal-body">
-              {latestBuild ? <>
-                <pre className="m-0 whitespace-pre-wrap text-slate-300">{latestBuild.output}</pre>
-                {latestBuild.diagnostics.filter((d) => d.severity === "error").map((d, i) => <div key={i} className="mt-1 text-rose-400">{d.file ? `${d.file}${d.line ? `:${d.line}` : ""}: ` : ""}{d.message}</div>)}
-              </> : <div className="text-slate-400">No build output yet. Click Run build to validate and compile source files.</div>}
-            </div>
-            <div className="border-t border-white/10 px-3 py-2">
-              <div className="text-[11px] font-bold text-slate-300">Build history</div>
-              <div className="mt-1.5 max-h-44 space-y-1 overflow-y-auto">
-                {bundle.builds.map((b) => (
-                  <div key={b.id} className="flex items-center gap-2 rounded-lg bg-white/5 px-2 py-1.5 text-[11px] text-slate-300">
-                    <span className={`nx-pill ${b.status === "success" ? "success" : "error"}`} style={{ fontSize: 9 }}>{b.status}</span>
-                    <span>preview v{b.previewVersion} · {b.durationMs}ms</span>
-                    <span className="ml-auto text-slate-500">{new Date(b.createdAt).toLocaleString()}</span>
-                  </div>
-                ))}
-                {!bundle.builds.length && <div className="py-2 text-[11px] text-slate-500">No builds recorded yet.</div>}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {rightTab === "changes" && (
-          <div className="ws-files-scroll min-h-0 flex-1 overflow-y-auto p-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-[12.5px] font-bold">Changes</div>
-              <span className="nx-pill warning" style={{ fontSize: 10 }}>{changesData.changed.length} changed</span>
-            </div>
-            <p className="nx-muted mt-1 text-[11px]">
-              {changesData.hasCheckpoint
-                ? `Compared with the latest checkpoint “${changesData.checkpoint?.label ?? "checkpoint"}” (${new Date(changesData.checkpoint!.createdAt).toLocaleString()}).`
-                : "No checkpoint yet — comparing against the initial project state. A checkpoint is saved automatically before the agent edits files."}
-            </p>
-            {!changesData.hasCheckpoint && changesData.changed.length === 0 && (
-              <div className="mt-3 rounded-xl border p-3 text-[11px] nx-muted" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                No tracked changes yet. Switch to Build mode to generate files, or edit files in the Code tab — NEXLY snapshots a checkpoint before agent edits so you can diff and restore here.
-              </div>
-            )}
-            <div className="mt-2 space-y-1.5">
-              {changesData.rows.map((r) => {
-                const open = changeFileKey === r.key;
-                const kindPill = r.kind === "added" ? <span className="nx-pill success" style={{ fontSize: 9.5 }}>added</span> : r.kind === "deleted" ? <span className="nx-pill error" style={{ fontSize: 9.5 }}>deleted</span> : r.kind === "modified" ? <span className="nx-pill warning" style={{ fontSize: 9.5 }}>modified</span> : <span className="nx-pill" style={{ fontSize: 9.5 }}>unchanged</span>;
-                return (
-                  <div key={r.key} className="rounded-xl border overflow-hidden" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
-                    <button type="button" className="flex w-full items-center gap-2 px-2.5 py-2 text-left" onClick={() => setChangeFileKey(open ? null : r.key)}>
-                      <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold">{r.path}</span>
-                      {kindPill}
-                      {r.kind !== "unchanged" && <span className="text-[10px]"><span className="text-emerald-600">+{r.added}</span> <span className="text-rose-600">−{r.removed}</span></span>}
-                      <ChevronRight size={12} className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
-                    </button>
-                    {open && r.kind !== "unchanged" && (
-                      <div className="border-t" style={{ borderColor: "var(--border)" }}>
-                        <div className="grid grid-cols-2">
-                          <div className="min-w-0 border-r" style={{ borderColor: "var(--border)" }}>
-                            <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-rose-600" style={{ background: "color-mix(in srgb, #f43f5e 8%, transparent)" }}>Before</div>
-                            <pre className="max-h-56 overflow-auto p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-words" style={{ background: "var(--code-bg)", color: "var(--code-ink)" }}>{r.before || "(new file)"}</pre>
-                          </div>
-                          <div className="min-w-0">
-                            <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-emerald-600" style={{ background: "color-mix(in srgb, #10b981 8%, transparent)" }}>After</div>
-                            <pre className="max-h-56 overflow-auto p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-words" style={{ background: "var(--code-bg)", color: "var(--code-ink)" }}>{r.after || "(deleted)"}</pre>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            {changesData.hasCheckpoint && changesData.changed.length === 0 && (
-              <div className="mt-3 rounded-xl border p-3 text-[11px] nx-muted" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                No changes since the latest checkpoint. Agent edits will appear here as soon as they happen.
-              </div>
-            )}
-            <div className="mt-3 flex gap-2">
-              <button className="nx-button sm" onClick={() => setModal("checkpoints")}><History size={12} /> View checkpoints</button>
-              <button className="nx-button sm" onClick={() => openRight("code")}><FileCode2 size={12} /> Open code</button>
-            </div>
-          </div>
-        )}
-
-        {rightTab === "checks" && (
-          <div className="ws-files-scroll min-h-0 flex-1 overflow-y-auto p-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-[12.5px] font-bold">Checks</div>
-              {checksSummary.latest ? <span className={`nx-pill ${checksSummary.latest.status === "success" ? "success" : "error"}`}>{checksSummary.latest.status} · v{checksSummary.latest.previewVersion}</span> : <span className="nx-pill warning">no runs yet</span>}
-            </div>
-            <p className="nx-muted mt-1 text-[11px]">Real build results from NEXLY&apos;s esbuild pipeline. Nothing here is simulated — every row is a recorded build.</p>
-
-            <div className="mt-3 grid grid-cols-3 gap-2">
-              <div className="rounded-xl border p-2.5 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                <div className="text-[16px] font-bold">{checksSummary.runs.length}</div>
-                <div className="text-[9.5px] uppercase tracking-wide nx-muted">total runs</div>
-              </div>
-              <div className="rounded-xl border p-2.5 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                <div className="text-[16px] font-bold text-emerald-600">{checksSummary.passed}</div>
-                <div className="text-[9.5px] uppercase tracking-wide nx-muted">passed</div>
-              </div>
-              <div className="rounded-xl border p-2.5 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                <div className="text-[16px] font-bold text-rose-600">{checksSummary.failed}</div>
-                <div className="text-[9.5px] uppercase tracking-wide nx-muted">failed</div>
-              </div>
-            </div>
-
-            {checksSummary.latest ? (
-              <div className="mt-3 rounded-xl border p-3" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
-                <div className="text-[12px] font-bold">Latest run</div>
-                <div className="nx-muted mt-0.5 text-[11px]">v{checksSummary.latest.previewVersion} · {checksSummary.latest.durationMs}ms · {new Date(checksSummary.latest.createdAt).toLocaleString()}</div>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  <span className="nx-pill success" style={{ fontSize: 10 }}>build · {checksSummary.latest.status}</span>
-                  <span className={`nx-pill ${checksSummary.errors ? "error" : "success"}`} style={{ fontSize: 10 }}>errors · {checksSummary.errors}</span>
-                  <span className={`nx-pill ${checksSummary.warnings ? "warning" : ""}`} style={{ fontSize: 10 }}>warnings · {checksSummary.warnings}</span>
-                  {checksSummary.lastPass && <span className="nx-pill" style={{ fontSize: 10 }}>last pass v{checksSummary.lastPass.previewVersion}</span>}
-                </div>
-                {checksSummary.latest.diagnostics.filter((d) => d.severity === "error").length > 0 && (
-                  <div className="mt-2 space-y-1">
-                    {checksSummary.latest.diagnostics.filter((d) => d.severity === "error").map((d, i) => (
-                      <div key={i} className="rounded-lg px-2 py-1.5 text-[11px] text-rose-700" style={{ background: "color-mix(in srgb, #f43f5e 9%, transparent)" }}>{d.file ? `${d.file}${d.line ? `:${d.line}` : ""}: ` : ""}{d.message}</div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="mt-3 rounded-xl border p-3 text-[11px] nx-muted" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-                No builds recorded yet. Run a build to see real results here.
-              </div>
-            )}
-
-            <div className="mt-3 text-[12px] font-bold">Run history</div>
-            <div className="mt-1.5 space-y-1.5">
-              {checksSummary.runs.map((b) => (
-                <div key={b.id} className="flex items-center gap-2 rounded-xl border px-2.5 py-2 text-[11px]" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
-                  <span className={`nx-pill ${b.status === "success" ? "success" : "error"}`} style={{ fontSize: 9.5 }}>{b.status}</span>
-                  <span className="font-semibold">v{b.previewVersion}</span>
-                  <span className="nx-muted">{b.durationMs}ms</span>
-                  <span className="nx-muted ml-auto">{new Date(b.createdAt).toLocaleString()}</span>
-                </div>
-              ))}
-              {!checksSummary.runs.length && <div className="py-2 text-[11px] nx-muted">No builds recorded yet.</div>}
-            </div>
-
-            <button className="nx-button sm primary mt-3 w-full justify-center" disabled={building} onClick={() => void runBuild()}>
-              {building ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />} Run build now
+        {diagVisible && (
+          <div className="ws-diag" style={latestBuildFailed ? { borderTopColor: "rgba(248,113,113,.5)" } : undefined}>
+            <button className="ws-diag-head" onClick={toggleDiag} aria-expanded={diagVisible}>
+              <ListChecks size={13} /> <span className="flex-1 text-left">{latestBuildFailed ? "Build failed — diagnostics" : "Diagnostics"}</span>
+              {latestBuild && <span className={`nx-pill ${latestBuild.status === "success" ? "success" : "error"}`} style={{ fontSize: 10 }}>{latestBuild.status} · v{latestBuild.previewVersion} · {latestBuild.durationMs}ms</span>}
+              {diagVisible ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
+            {diagVisible && (
+              <div className="ws-diag-body">
+                {latestBuild ? <>
+                  {latestBuild.diagnostics.filter((d) => d.severity === "error").map((d, i) => <div key={i} className="diag-error">{d.file ? `${d.file}${d.line ? `:${d.line}` : ""}: ` : ""}{d.message}</div>)}
+                  <pre>{latestBuild.output}</pre>
+                  <div className="diag-sub">Recent builds</div>
+                  {bundle.builds.slice(0, 5).map((b) => (
+                    <div key={b.id} className="diag-row"><span className={b.status === "success" ? "text-emerald-400" : "text-rose-400"}>●</span><span>{b.status} · v{b.previewVersion} · {b.durationMs}ms</span><span className="ml-auto opacity-60">{new Date(b.createdAt).toLocaleString()}</span></div>
+                  ))}
+                </> : <div className="opacity-70">No build output yet. Run a build to see diagnostics here.</div>}
+                {changesData.changed.length > 0 && <>
+                  <div className="diag-sub"><FileDiff size={12} /> Changed vs latest checkpoint ({changesData.changed.length})</div>
+                  {changesData.changed.slice(0, 12).map((r) => (
+                    <button key={r.key} className="diag-row diag-link" onClick={() => { const f = bundle.files.find((x) => x.path === r.path); if (f) selectFile(f); }}>
+                      <span className="min-w-0 flex-1 truncate">{r.path}</span>
+                      <span className={r.kind === "added" ? "text-emerald-400" : r.kind === "deleted" ? "text-rose-400" : "text-amber-300"}>{r.kind}</span>
+                      <span><span className="text-emerald-400">+{r.added}</span> <span className="text-rose-400">−{r.removed}</span></span>
+                    </button>
+                  ))}
+                </>}
+              </div>
+            )}
           </div>
         )}
       </aside>
