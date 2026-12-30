@@ -6,3 +6,4 @@ node_modules/
 .env.local
 .nexly-pgdata/
 tsconfig.tsbuildinfo
+.env.supabase.local

@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { integrations, projects, type Project } from "@/db/schema";
 import { getOwnedProject, saveFileMap } from "@/lib/projects";
 import { createCheckpoint } from "@/lib/projects";
-import { decryptSecret, encryptSecret, recordAudit, safeProjectPath } from "@/lib/security";
+import { createOAuthState, decryptSecret, encryptSecret, recordAudit, safeProjectPath } from "@/lib/security";
 
 export async function getGithubIntegration(userId: string) {
   const [row] = await db.select().from(integrations).where(and(eq(integrations.userId, userId), eq(integrations.provider, "github"))).limit(1);
@@ -22,7 +22,7 @@ export function getGithubAuthorizeUrl(userId: string) {
   const { clientId } = getGithubOauthConfig();
   if (!clientId) throw new Error("GitHub OAuth is not configured on this server. Connect using a personal access token instead.");
   const redirectUri = `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/api/integrations/github/callback`;
-  const state = Buffer.from(JSON.stringify({ userId, nonce: Math.random().toString(36).slice(2) })).toString("base64url");
+  const state = createOAuthState("github", userId);
   return `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=repo+read:user&state=${encodeURIComponent(state)}`;
 }
 

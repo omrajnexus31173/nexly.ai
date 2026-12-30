@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { describe, it } from "node:test";
 
 // src/db throws at import time without DATABASE_URL; the pool itself never
@@ -6,7 +7,7 @@ import { describe, it } from "node:test";
 process.env.DATABASE_URL ||= "postgresql://postgres:postgres@127.0.0.1:5433/postgres";
 process.env.SESSION_SECRET ||= "unit-test-secret";
 
-const { safeProjectPath, isDestructivePath, encryptSecret, decryptSecret, sha256 } = await import("../src/lib/security.ts");
+const { safeProjectPath, isDestructivePath, encryptSecret, decryptSecret, sha256, createOAuthState, verifyOAuthState } = await import("../src/lib/security.ts");
 const { inferProjectCategory } = await import("../src/lib/projects.ts");
 
 describe("safeProjectPath", () => {
@@ -48,6 +49,35 @@ describe("credential vault", () => {
   it("hashes deterministically for session tokens", () => {
     assert.equal(sha256("abc"), sha256("abc"));
     assert.notEqual(sha256("abc"), sha256("abd"));
+  });
+});
+
+describe("signed OAuth state", () => {
+  it("round-trips the initiating user id", () => {
+    const state = createOAuthState("github", "user-123");
+    assert.equal(verifyOAuthState("github", state), "user-123");
+  });
+  it("rejects a state minted for a different provider", () => {
+    const state = createOAuthState("github", "user-123");
+    assert.equal(verifyOAuthState("vercel", state), null);
+  });
+  it("rejects tampered payloads and signatures", () => {
+    const state = createOAuthState("github", "user-123");
+    const [payload, signature] = state.split(".");
+    const forgedPayload = Buffer.from(JSON.stringify({ userId: "victim-999", exp: Date.now() + 600_000, nonce: "x" }), "utf8").toString("base64url");
+    assert.equal(verifyOAuthState("github", `${forgedPayload}.${signature}`), null);
+    assert.equal(verifyOAuthState("github", `${payload}.${"A".repeat(signature.length)}`), null);
+    assert.equal(verifyOAuthState("github", payload), null);
+    assert.equal(verifyOAuthState("github", null), null);
+    assert.equal(verifyOAuthState("github", ""), null);
+  });
+  it("rejects an expired but correctly signed state", () => {
+    // Forge an expired payload with a valid signature by temporarily using a
+    // state whose exp has passed: sign manually with the same algorithm.
+    const key = crypto.createHash("sha256").update("nexly-oauth-state-v1:unit-test-secret").digest();
+    const payload = Buffer.from(JSON.stringify({ userId: "user-123", exp: Date.now() - 1000, nonce: "x" }), "utf8").toString("base64url");
+    const signature = crypto.createHmac("sha256", key).update(`github.${payload}`).digest("base64url");
+    assert.equal(verifyOAuthState("github", `${payload}.${signature}`), null);
   });
 });
 

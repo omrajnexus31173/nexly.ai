@@ -83,3 +83,40 @@ Still open (require user decisions/credentials, by design):
 - Vercel project creation + deployment of the platform itself (code is ready; needs `DATABASE_URL` + `SECRET_ENCRYPTION_KEY`).
 - Real GitHub/Vercel/AI-provider calls (mock-verified only; no credentials in sandbox).
 - Image generation with a real key (honest 403/503 gating verified; success path mock-shaped but not live-tested).
+
+## Post-implementation verification (2026-12-30)
+
+Scope: prove genuine end-to-end function (not just compilation) after the repair/redesign implementation. No production deployment was made and no production env vars were changed.
+
+### GitHub
+- Branch `arena/f40626c4-nexly-ai` verified pushed at `56ada26e4166efdcbb4dbfa7decf536028b61005`; local == remote; tree clean before this pass. URL: https://github.com/omrajnexus31173/nexly.ai/tree/arena/f40626c4-nexly-ai
+
+### Supabase
+- Previously recorded project `nexly-platform` ref `gffujipfgqhrykwjexfa`: `get_project` returns 404 "Resource has been removed"; `list_projects` shows only the same 6 unrelated, paused projects — the recorded project no longer exists/is inaccessible in the connected account. Nothing was reset/overwritten anywhere.
+- With explicit authorization, created NEW dedicated project `nexly-platform` — ref `szhdghyfdikpbbhotwwi`, org `ixutbgjogzdgvvbszest`, region `ap-south-1` (Mumbai, India), Postgres 17, `ACTIVE_HEALTHY` (all services healthy incl. pooler).
+- Schema applied via Supabase migrations `create_nexly_core_tables` + `create_nexly_project_tables` (the new canonical `src/db/0000_schema.sql`: 15 tables, 23 FKs, 30 indexes), then idempotent `0001_rls.sql` + `0002_conversations_assets.sql`. Verified by introspection: 15/15 tables, `projects.is_pinned` + `project_messages.conversation_id` present, 12 RLS-enabled tables + 12 policies, role `nexly_app` NOBYPASSRLS.
+- Live tenant-isolation probe: two throwaway users/projects inserted; under the RLS-enforced `authenticator` role with `app.user_id` set per tenant, each tenant saw exactly 1 project (visible_a=1, visible_b=1). Probe rows deleted; database left empty.
+- `0000+0001+0002` also re-applied cleanly on local PGlite (12 RLS-enabled tables) — the same files work on both engines.
+- This sandbox's outbound network cannot reach Supabase directly (pooler and direct connections rejected/terminated), so the app could not be pointed at Supabase from here; app↔schema compatibility is verified against the identical schema on PGlite, and the pooler reports `ACTIVE_HEALTHY`. First app→pooler connection will occur on Vercel.
+- Supabase Auth config left untouched (NEXLY uses its own user store; Supabase Auth is unused by the app).
+
+### Security fix in this pass
+- OAuth `state` (GitHub/Vercel account linking) was unsigned base64url JSON containing `userId` — forgeable (account-linking login-CSRF). Now HMAC-SHA256-signed (`createOAuthState`/`verifyOAuthState` in `src/lib/security.ts`): signature over provider+payload, constant-time comparison, 10-minute expiry, random nonce; production requires `SESSION_SECRET`/`SECRET_ENCRYPTION_KEY`. Covered by 4 new unit tests (24/24 total pass).
+
+### Functional verification (actual runs, this pass)
+- `tsc --noEmit` clean · `eslint .` clean · unit tests **24/24** · `next build` PASS (all routes incl. integrations/assets/conversations).
+- Live E2E (`scripts/verify-e2e.mjs`): **25/25 PASS** — health, landing, unauthenticated block, registration + welcome project, cross-user denial, plan/spec persistence, Chat + Plan read-only, Build 9+ files + compile + preview, CSS/data patch preserving instructions, syntax-error checkpoint repair, checkpoint/delete-safeguard/restore, ZIP export, unconfigured paid-provider block (zero external calls), NEXT/NODE/HTML stack previews, conversations + attachments scoping, pinning, real PDF (owner-scoped), image-gate refusal, RLS isolation, workspace/dashboard SSR.
+- Mock integration suite (`scripts/verify-integrations.ts`): **5/5 groups PASS** (GitHub OAuth/token flows, Vercel deploy flow, model selection, provider-failure fallback, AES-256-GCM vault). These use local stub servers — real external calls remain **not verified** (no credentials).
+- Manual page matrix (live server, demo session): `/` 200 · `/auth` 200 · `/dashboard` 307 unauth / 200 demo · `/settings` 307/200 · `/projects/new` 307/200 · `/projects/<id>` workspace 307/200 · `/api/projects` 401 unauth / 200 demo.
+- Security greps: no non-`NEXT_PUBLIC_APP_URL` public secrets; no secret logging in app code (the only `console.log` is inside the generated-project scaffold template); no `eval`/`exec`/`child_process` in `src`; no hardcoded secret-shaped literals; audit-log details contain no tokens or keys.
+
+### Vercel readiness
+- Connected Vercel account (`omrajnexus31173`) reachable; **no NEXLY project exists there yet** and nothing is deployed; no NEXLY env vars exist to audit (none created/read/changed). Production build passes.
+- Known serverless caveat (unchanged, documented): per-project build workspaces/previews use the local FS (`.nexly-workspaces/`, `.nexly-builds/`) — fine on long-lived hosts; on Vercel serverless this only survives a single invocation/ephemeral FS, so persistent previews need external storage or a worker. ZIP/full-source download works anywhere. In-memory rate limits are per-instance.
+- To deploy (needs explicit authorization): create the Vercel project (Next.js) from this repo/branch, set `DATABASE_URL` (Supabase pooler for `szhdghyfdikpbbhotwwi`), `SECRET_ENCRYPTION_KEY`, `SESSION_SECRET`, `NEXT_PUBLIC_APP_URL`, optional OAuth/provider keys. Migrations are already applied on Supabase.
+
+### Still not verified / open
+- Real GitHub/Vercel/AI-provider API calls (no credentials) — mock-verified only.
+- Image-generation success path with a real key (honest gating verified live).
+- App server ↔ Supabase pooler connectivity from a network that can reach Supabase (sandbox egress blocked).
+- Vercel deployment itself (not authorized yet).

@@ -47,9 +47,9 @@ DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5433/postgres npm run dev
 
 ## Database & Supabase
 
-- Schema: `src/db/schema.ts` (Drizzle) + versioned SQL migrations `src/db/0001_rls.sql` (tenant RLS) and `src/db/0002_conversations_assets.sql` (conversations, pins, assets — additive/backward-compatible).
-- Works against Supabase via its pooler `DATABASE_URL`, or any PostgreSQL 14+.
-- Audit finding (2026-12-30): the connected Supabase organization has 6 projects, all paused (`INACTIVE`), none named NEXLY — their databases are not accessible until restored. Provisioning a dedicated `nexly` Supabase project and applying migrations 0001+0002 is the supported path; no existing Supabase project was modified.
+- Schema: `src/db/schema.ts` (Drizzle) + versioned SQL migrations: `0000_schema.sql` (canonical fresh-database schema, idempotent), `0001_rls.sql` (tenant RLS), and `0002_conversations_assets.sql` (conversations, pins, assets — additive/backward-compatible). Apply in order `0000 → 0001 → 0002` on a fresh database.
+- **Production database (provisioned 2026-12-30):** dedicated Supabase project **`nexly-platform`** (ref `szhdghyfdikpbbhotwwi`, region `ap-south-1`, PostgreSQL 17) in org `ixutbgjogzdgvvbszest`. The previously recorded project (`gffujipfgqhrykwjexfa`) was confirmed removed (404) and the account's other 6 projects are unrelated/paused, so a new dedicated project was created with explicit authorization. Migrations `create_nexly_core_tables` + `create_nexly_project_tables` (the 0000 schema) plus idempotent application of 0001+0002 are recorded/applied; verified: 15 tables, 23 foreign keys, 30 indexes, 12 RLS-enabled tables with 12 tenant policies, and a live two-tenant isolation probe under an RLS-enforced role (probe rows deleted afterwards; database left empty).
+- Production `DATABASE_URL` uses the Supabase **pooler**: `postgresql://postgres.szhdghyfdikpbbhotwwi:<DB_PASSWORD>@aws-0-ap-south-1.pooler.supabase.com:5432/postgres` (password from the Supabase dashboard — never commit it). PGlite (`npm run db:dev`) remains strictly a local-development database; `drizzle.config.ts` refuses a localhost database when `NODE_ENV=production`.
 
 ## Vercel deployment (platform)
 
@@ -58,7 +58,7 @@ DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5433/postgres npm run dev
 3. Apply migrations 0001+0002 to that database, then deploy.
 4. Optional: set GitHub/Vercel OAuth apps with callbacks `${NEXT_PUBLIC_APP_URL}/api/integrations/github/callback` and `.../vercel/callback`.
 
-Status: the codebase is deployment-ready, but **no Vercel project exists yet in the connected account and nothing has been deployed** — provisioning needs an explicit go-ahead plus the `DATABASE_URL` decision above.
+Status: the production build passes and the Supabase database above is provisioned and verified. The connected Vercel account (`omrajnexus31173`) has **no NEXLY project yet and nothing is deployed** — creating the project, setting env vars, and deploying still need an explicit go-ahead. The development sandbox cannot reach Supabase directly (outbound network restricted), so the app was verified against the identical schema on local PGlite; the first real pooler connection will happen on Vercel.
 
 ## Honest limitations
 
@@ -71,13 +71,13 @@ Status: the codebase is deployment-ready, but **no Vercel project exists yet in 
 ## Verification
 
 ```bash
-npm test                                   # 20 unit tests (security vault, paths, PDF writer, scaffold)
+npm test                                   # 24 unit tests (security vault, OAuth state signing, paths, PDF writer, scaffold)
 npm run typecheck                          # tsc --noEmit
 npm run lint                               # eslint
 DATABASE_URL=... npm run build             # production build
 DATABASE_URL=... npm run start             # then, in another terminal:
-DATABASE_URL=... node scripts/verify-e2e.mjs          # 24 live HTTP checks (auth, tenancy, agent modes, builds, previews, conversations, pins, PDF, RLS)
+DATABASE_URL=... node scripts/verify-e2e.mjs          # 25 live HTTP checks (auth, tenancy, agent modes, builds, previews, conversations, pins, PDF, RLS, SSR)
 DATABASE_URL=... npx tsx scripts/verify-integrations.ts  # mock GitHub/Vercel/AI: commits, deploys, fallback, encryption
 ```
 
-Latest verified results (2026-12-30): typecheck clean, lint clean, unit 20/20, production build passes, E2E 24/24, mock integrations 5/5 groups pass. Real GitHub/Vercel/provider calls remain **not verified** (no credentials in this environment) — the mock suite exercises the same code paths against local stub servers.
+Latest verified results (2026-12-30 post-implementation verification): typecheck clean, lint clean, unit 24/24, production build passes, live E2E 25/25, mock integrations 5/5 groups pass, Supabase `nexly-platform` schema + RLS tenant isolation verified live (see Database section). GitHub/Vercel OAuth `state` parameters are now HMAC-signed with a 10-minute expiry (previously unsigned base64 JSON). Real GitHub/Vercel/AI-provider calls remain **not verified** (no credentials in this environment) — the mock suite exercises the same code paths against local stub servers.
