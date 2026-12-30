@@ -65,3 +65,21 @@ projects, Vercel account projects, and live runtime verification against a local
 ## Repair plan (this session)
 
 1. ✅ Checkpoint + audit (this file). 2. Core reliability: lint, encryption key, OAuth origin, hero asset, env/drizzle/test-harness fixes. 3. Workspace redesign to spec (left nav/projects/conversations · center chat · right tabs). 4. Conversations + pins (migration 0002, backward-compatible). 5. Streaming deltas (incl. Gemini SSE), stop button, composer attachments, retry. 6. Real PDF export + gated image generation (assets). 7. Unit tests + full E2E/integration rerun. 8. README/env checklist; Vercel/Supabase provisioning only with explicit authorization.
+
+## Resolution status (2026-12-30, later same day)
+
+All P0 items fixed and verified. P1 items 7–16 implemented. Final verification:
+`tsc` clean · `eslint` clean (0 errors) · unit tests **20/20** · `next build` passes ·
+E2E **24/24** · mock integrations **5/5** groups pass.
+
+Notable reproduced defect found during repair: `drizzle-kit push` recreated `projects`
+and `project_files` when 0002 added FKs, silently dropping RLS enablement
+(`relrowsecurity=false`). Diagnosed via `pg_class`, fixed by re-applying 0001+0002,
+and documented as a required post-push step in the README. Tenant-scoped app queries
+protected data throughout (RLS is defense-in-depth under app-level `user_id` scoping).
+
+Still open (require user decisions/credentials, by design):
+- Dedicated Supabase `nexly` project provisioning (existing 6 projects are paused; untouched).
+- Vercel project creation + deployment of the platform itself (code is ready; needs `DATABASE_URL` + `SECRET_ENCRYPTION_KEY`).
+- Real GitHub/Vercel/AI-provider calls (mock-verified only; no credentials in sandbox).
+- Image generation with a real key (honest 403/503 gating verified; success path mock-shaped but not live-tested).
