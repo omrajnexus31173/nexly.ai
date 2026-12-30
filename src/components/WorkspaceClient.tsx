@@ -1,17 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   Bot,
   CheckCircle2,
+  ChevronRight,
   Code2,
   Download,
   ExternalLink,
   Eye,
   FileCode2,
+  FileDiff,
   FilePlus2,
   FileText,
   FolderTree,
@@ -19,6 +21,7 @@ import {
   History,
   Image as ImageIcon,
   Layers,
+  ListChecks,
   Loader2,
   LogOut,
   MessageSquare,
@@ -98,13 +101,22 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [selectedPath, setSelectedPath] = useState(initialBundle.files[0]?.path || "");
   const [draftContent, setDraftContent] = useState(initialBundle.files[0]?.content || "");
   const [dirty, setDirty] = useState(false);
-  const [rightTab, setRightTab] = useState<"preview" | "code" | "files" | "terminal">("preview");
-  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat" | "files" | "nav">("chat");
+  const [rightTab, setRightTab] = useState<"preview" | "code" | "files" | "terminal" | "changes" | "checks">("preview");
+  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat" | "files" | "nav" | "changes" | "checks">("chat");
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
   const [previewHtml, setPreviewHtml] = useState<string>("");
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [mode, setMode] = useState<OperatingMode>(initialBundle.files.length ? "chat" : "build");
+  const [panelWidths, setPanelWidths] = useState<{ left: number; right: number }>(() => {
+    try {
+      const raw = localStorage.getItem("nexly-ws-panels");
+      if (raw) { const p = JSON.parse(raw) as { left?: number; right?: number }; return { left: Math.min(400, Math.max(200, p.left ?? 268)), right: Math.min(900, Math.max(320, p.right ?? 512)) }; }
+    } catch { /* ignore */ }
+    return { left: 268, right: 512 };
+  });
+  const [resizing, setResizing] = useState(false);
+  const [changeFileKey, setChangeFileKey] = useState<string | null>(null);
   const [preference, setPreference] = useState("auto");
   const [prompt, setPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
@@ -183,6 +195,63 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   useEffect(() => { if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight; }, [bundle.messages.length, agentEvents.length, streamingText]);
 
   const latestBuild = bundle.builds[0];
+
+  type ChangeRow = { key: string; path: string; kind: "modified" | "added" | "deleted" | "unchanged"; before: string; after: string; added: number; removed: number };
+  const changesData = useMemo(() => {
+    const current = new Map(bundle.files.map((f) => [f.path, f.content]));
+    const checkpoint = bundle.checkpoints[0];
+    const prior = new Map<string, string>();
+    if (checkpoint) {
+      const snap = (checkpoint as { fileCount?: { path: string; content: string }[] }).fileCount;
+      for (const f of snap ?? []) prior.set(f.path, f.content);
+    }
+    const countLines = (s: string) => (s ? s.split("\n").length : 0);
+    const rows: ChangeRow[] = [];
+    const all = new Set<string>([...current.keys(), ...prior.keys()]);
+    for (const path of [...all].sort((a, b) => a.localeCompare(b))) {
+      const after = current.get(path) ?? "";
+      const before = prior.get(path) ?? "";
+      const inCurrent = current.has(path);
+      const inPrior = prior.has(path);
+      if (inCurrent && inPrior && before === after) { rows.push({ key: path, path, kind: "unchanged", before, after, added: 0, removed: 0 }); continue; }
+      const kind: ChangeRow["kind"] = !inPrior ? "added" : !inCurrent ? "deleted" : "modified";
+      rows.push({ key: path, path, kind, before, after, added: after ? countLines(after) : 0, removed: before ? countLines(before) : 0 });
+    }
+    const changed = rows.filter((r) => r.kind !== "unchanged");
+    return { checkpoint, rows, changed, hasCheckpoint: Boolean(checkpoint) };
+  }, [bundle.files, bundle.checkpoints]);
+
+  const checksSummary = useMemo(() => {
+    const runs = [...bundle.builds].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const latest = runs[0];
+    const errors = (latest?.diagnostics ?? []).filter((d) => d.severity === "error").length;
+    const warnings = (latest?.diagnostics ?? []).filter((d) => d.severity === "warning").length;
+    const passed = runs.filter((r) => r.status === "success").length;
+    const failed = runs.filter((r) => r.status === "failed").length;
+    const lastPass = runs.find((r) => r.status === "success");
+    return { runs, latest, errors, warnings, passed, failed, lastPass };
+  }, [bundle.builds]);
+
+  function startPanelResize(side: "left" | "right") {
+    return (e: React.PointerEvent) => {
+      e.preventDefault();
+      setResizing(true);
+      const startX = e.clientX;
+      const start = panelWidths[side];
+      const move = (ev: PointerEvent) => {
+        if (side === "left") setPanelWidths((p) => ({ ...p, left: Math.min(400, Math.max(200, start + (ev.clientX - startX))) }));
+        else setPanelWidths((p) => ({ ...p, right: Math.min(900, Math.max(320, start - (ev.clientX - startX))) }));
+      };
+      const up = () => {
+        setResizing(false);
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        setPanelWidths((cur) => { try { localStorage.setItem("nexly-ws-panels", JSON.stringify(cur)); } catch { /* ignore */ } return cur; });
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    };
+  }
   const assets = bundle.assets || [];
   const planSteps = Array.isArray(bundle.project.plan?.steps) ? bundle.project.plan.steps as Array<{ phase: string; title: string; details: string; files?: string[] }> : [];
   const specFeatures = Array.isArray(bundle.project.specification?.coreFeatures) ? bundle.project.specification.coreFeatures as string[] : [];
@@ -192,9 +261,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const pinnedProjects = filteredProjects.filter((p) => p.isPinned);
   const filteredConversations = sortedConversations.filter((c) => c.title.toLowerCase().includes(navQuery.toLowerCase()));
 
-  function openRight(tab: "preview" | "code" | "files" | "terminal") {
+  function openRight(tab: "preview" | "code" | "files" | "terminal" | "changes" | "checks") {
     setRightTab(tab);
-    if (tab === "preview" || tab === "code" || tab === "files") setMobileTab(tab);
+    if (tab === "preview" || tab === "code" || tab === "files" || tab === "changes" || tab === "checks") setMobileTab(tab);
   }
 
   function selectFile(file: WorkspaceFile) {
@@ -448,9 +517,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     finally { setAssetBusy(null); }
   }
 
-  function selectMobileTab(tab: "preview" | "code" | "chat" | "files" | "nav") {
+  function selectMobileTab(tab: "preview" | "code" | "chat" | "files" | "nav" | "changes" | "checks") {
     setMobileTab(tab);
-    if (tab === "preview" || tab === "code" || tab === "files") setRightTab(tab);
+    if (tab === "preview" || tab === "code" || tab === "files" || tab === "changes" || tab === "checks") setRightTab(tab);
   }
 
   const fileGroups = new Map<string, WorkspaceFile[]>();
@@ -459,7 +528,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     fileGroups.set(group, [...(fileGroups.get(group) || []), file]);
   }
 
-  return <div className="ws-shell">
+  return <div className={`ws-shell ${resizing ? "resizing" : ""}`} style={{ ["--ws-left" as string]: `${panelWidths.left}px`, ["--ws-right" as string]: `${panelWidths.right}px` }}>
     <header className="ws-topbar">
       <div className="flex min-w-0 items-center gap-2.5">
         <Link href="/dashboard" className="nx-button sm ghost" style={{ padding: 6 }} title="Dashboard"><ArrowLeft size={16} /></Link>
@@ -479,7 +548,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     </header>
 
     <div className="ws-mobile-tabs">
-      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"], ["nav", Layers, "Menu"]] as const).map(([id, Icon, label]) => (
+      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"], ["changes", FileDiff, "Changes"], ["checks", ListChecks, "Checks"], ["nav", Layers, "Menu"]] as const).map(([id, Icon, label]) => (
         <button key={id} onClick={() => selectMobileTab(id)} className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[11.5px] font-bold" style={{ color: mobileTab === id ? "var(--brand)" : "var(--muted)", borderBottom: mobileTab === id ? "2px solid var(--brand)" : "2px solid transparent" }} aria-label={label}>
           <Icon size={14} /><span className="ws-hide-mobile">{label}</span>
         </button>
@@ -592,6 +661,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       </aside>
 
       {/* ── CENTER: AI conversation ── */}
+      <div className="ws-divider" aria-hidden="true" role="separator" onPointerDown={startPanelResize("left")} />
       <section className="ws-center ws-chat-panel">
         <div className="ws-chat-head">
           <div className="min-w-0">
@@ -667,8 +737,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         </div>
 
         <div className="ws-chat-composer">
-          <div className="flex gap-1 overflow-x-auto pb-1">
-            {quickPrompts.map((qp) => <button key={qp} disabled={agentBusy} onClick={() => sendAgent(qp)} className="shrink-0 rounded-full border px-2 py-1 text-[10.5px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>{qp}</button>)}
+          <div className="flex flex-wrap gap-1.5">
+            {quickPrompts.map((qp) => <button key={qp} disabled={agentBusy} onClick={() => sendAgent(qp)} className="rounded-full border px-2 py-1 text-[10.5px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>{qp}</button>)}
           </div>
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
@@ -698,12 +768,15 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       </section>
 
       {/* ── RIGHT: Preview / Code / Files / Terminal ── */}
+      <div className="ws-divider" aria-hidden="true" role="separator" onPointerDown={startPanelResize("right")} />
       <aside className="ws-right ws-side">
         <div className="ws-panel-tabs" role="tablist" aria-label="Project output">
           <button className={`ws-panel-tab ${rightTab === "preview" ? "active" : ""}`} onClick={() => openRight("preview")}><Eye size={13} /> Preview</button>
           <button className={`ws-panel-tab ${rightTab === "code" ? "active" : ""}`} onClick={() => openRight("code")}><Code2 size={13} /> Code</button>
           <button className={`ws-panel-tab ${rightTab === "files" ? "active" : ""}`} onClick={() => openRight("files")}><FolderTree size={13} /> Files{lastChangedPaths.length ? ` (${lastChangedPaths.length} changed)` : ""}</button>
           <button className={`ws-panel-tab ${rightTab === "terminal" ? "active" : ""}`} onClick={() => openRight("terminal")}><Terminal size={13} /> Terminal{latestBuild ? <span className={latestBuild.status === "success" ? "text-emerald-500" : "text-rose-500"}> ●</span> : null}</button>
+          <button className={`ws-panel-tab ${rightTab === "changes" ? "active" : ""}`} onClick={() => openRight("changes")}><FileDiff size={13} /> Changes{changesData.changed.length ? <span className="nx-pill warning" style={{ padding: "0 6px", fontSize: 10 }}>{changesData.changed.length}</span> : null}</button>
+          <button className={`ws-panel-tab ${rightTab === "checks" ? "active" : ""}`} onClick={() => openRight("checks")}><ListChecks size={13} /> Checks{checksSummary.latest ? <span className={checksSummary.latest.status === "success" ? "text-emerald-500" : "text-rose-500"}> ●</span> : null}</button>
         </div>
 
         {rightTab === "preview" && (
@@ -857,6 +930,130 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                 {!bundle.builds.length && <div className="py-2 text-[11px] text-slate-500">No builds recorded yet.</div>}
               </div>
             </div>
+          </div>
+        )}
+
+        {rightTab === "changes" && (
+          <div className="ws-files-scroll min-h-0 flex-1 overflow-y-auto p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[12.5px] font-bold">Changes</div>
+              <span className="nx-pill warning" style={{ fontSize: 10 }}>{changesData.changed.length} changed</span>
+            </div>
+            <p className="nx-muted mt-1 text-[11px]">
+              {changesData.hasCheckpoint
+                ? `Compared with the latest checkpoint “${changesData.checkpoint?.label ?? "checkpoint"}” (${new Date(changesData.checkpoint!.createdAt).toLocaleString()}).`
+                : "No checkpoint yet — comparing against the initial project state. A checkpoint is saved automatically before the agent edits files."}
+            </p>
+            {!changesData.hasCheckpoint && changesData.changed.length === 0 && (
+              <div className="mt-3 rounded-xl border p-3 text-[11px] nx-muted" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                No tracked changes yet. Switch to Build mode to generate files, or edit files in the Code tab — NEXLY snapshots a checkpoint before agent edits so you can diff and restore here.
+              </div>
+            )}
+            <div className="mt-2 space-y-1.5">
+              {changesData.rows.map((r) => {
+                const open = changeFileKey === r.key;
+                const kindPill = r.kind === "added" ? <span className="nx-pill success" style={{ fontSize: 9.5 }}>added</span> : r.kind === "deleted" ? <span className="nx-pill error" style={{ fontSize: 9.5 }}>deleted</span> : r.kind === "modified" ? <span className="nx-pill warning" style={{ fontSize: 9.5 }}>modified</span> : <span className="nx-pill" style={{ fontSize: 9.5 }}>unchanged</span>;
+                return (
+                  <div key={r.key} className="rounded-xl border overflow-hidden" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+                    <button type="button" className="flex w-full items-center gap-2 px-2.5 py-2 text-left" onClick={() => setChangeFileKey(open ? null : r.key)}>
+                      <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold">{r.path}</span>
+                      {kindPill}
+                      {r.kind !== "unchanged" && <span className="text-[10px]"><span className="text-emerald-600">+{r.added}</span> <span className="text-rose-600">−{r.removed}</span></span>}
+                      <ChevronRight size={12} className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
+                    </button>
+                    {open && r.kind !== "unchanged" && (
+                      <div className="border-t" style={{ borderColor: "var(--border)" }}>
+                        <div className="grid grid-cols-2">
+                          <div className="min-w-0 border-r" style={{ borderColor: "var(--border)" }}>
+                            <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-rose-600" style={{ background: "color-mix(in srgb, #f43f5e 8%, transparent)" }}>Before</div>
+                            <pre className="max-h-56 overflow-auto p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-words" style={{ background: "var(--code-bg)", color: "var(--code-ink)" }}>{r.before || "(new file)"}</pre>
+                          </div>
+                          <div className="min-w-0">
+                            <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-emerald-600" style={{ background: "color-mix(in srgb, #10b981 8%, transparent)" }}>After</div>
+                            <pre className="max-h-56 overflow-auto p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-words" style={{ background: "var(--code-bg)", color: "var(--code-ink)" }}>{r.after || "(deleted)"}</pre>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {changesData.hasCheckpoint && changesData.changed.length === 0 && (
+              <div className="mt-3 rounded-xl border p-3 text-[11px] nx-muted" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                No changes since the latest checkpoint. Agent edits will appear here as soon as they happen.
+              </div>
+            )}
+            <div className="mt-3 flex gap-2">
+              <button className="nx-button sm" onClick={() => setModal("checkpoints")}><History size={12} /> View checkpoints</button>
+              <button className="nx-button sm" onClick={() => openRight("code")}><FileCode2 size={12} /> Open code</button>
+            </div>
+          </div>
+        )}
+
+        {rightTab === "checks" && (
+          <div className="ws-files-scroll min-h-0 flex-1 overflow-y-auto p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[12.5px] font-bold">Checks</div>
+              {checksSummary.latest ? <span className={`nx-pill ${checksSummary.latest.status === "success" ? "success" : "error"}`}>{checksSummary.latest.status} · v{checksSummary.latest.previewVersion}</span> : <span className="nx-pill warning">no runs yet</span>}
+            </div>
+            <p className="nx-muted mt-1 text-[11px]">Real build results from NEXLY&apos;s esbuild pipeline. Nothing here is simulated — every row is a recorded build.</p>
+
+            <div className="mt-3 grid grid-cols-3 gap-2">
+              <div className="rounded-xl border p-2.5 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                <div className="text-[16px] font-bold">{checksSummary.runs.length}</div>
+                <div className="text-[9.5px] uppercase tracking-wide nx-muted">total runs</div>
+              </div>
+              <div className="rounded-xl border p-2.5 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                <div className="text-[16px] font-bold text-emerald-600">{checksSummary.passed}</div>
+                <div className="text-[9.5px] uppercase tracking-wide nx-muted">passed</div>
+              </div>
+              <div className="rounded-xl border p-2.5 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                <div className="text-[16px] font-bold text-rose-600">{checksSummary.failed}</div>
+                <div className="text-[9.5px] uppercase tracking-wide nx-muted">failed</div>
+              </div>
+            </div>
+
+            {checksSummary.latest ? (
+              <div className="mt-3 rounded-xl border p-3" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+                <div className="text-[12px] font-bold">Latest run</div>
+                <div className="nx-muted mt-0.5 text-[11px]">v{checksSummary.latest.previewVersion} · {checksSummary.latest.durationMs}ms · {new Date(checksSummary.latest.createdAt).toLocaleString()}</div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  <span className="nx-pill success" style={{ fontSize: 10 }}>build · {checksSummary.latest.status}</span>
+                  <span className={`nx-pill ${checksSummary.errors ? "error" : "success"}`} style={{ fontSize: 10 }}>errors · {checksSummary.errors}</span>
+                  <span className={`nx-pill ${checksSummary.warnings ? "warning" : ""}`} style={{ fontSize: 10 }}>warnings · {checksSummary.warnings}</span>
+                  {checksSummary.lastPass && <span className="nx-pill" style={{ fontSize: 10 }}>last pass v{checksSummary.lastPass.previewVersion}</span>}
+                </div>
+                {checksSummary.latest.diagnostics.filter((d) => d.severity === "error").length > 0 && (
+                  <div className="mt-2 space-y-1">
+                    {checksSummary.latest.diagnostics.filter((d) => d.severity === "error").map((d, i) => (
+                      <div key={i} className="rounded-lg px-2 py-1.5 text-[11px] text-rose-700" style={{ background: "color-mix(in srgb, #f43f5e 9%, transparent)" }}>{d.file ? `${d.file}${d.line ? `:${d.line}` : ""}: ` : ""}{d.message}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="mt-3 rounded-xl border p-3 text-[11px] nx-muted" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                No builds recorded yet. Run a build to see real results here.
+              </div>
+            )}
+
+            <div className="mt-3 text-[12px] font-bold">Run history</div>
+            <div className="mt-1.5 space-y-1.5">
+              {checksSummary.runs.map((b) => (
+                <div key={b.id} className="flex items-center gap-2 rounded-xl border px-2.5 py-2 text-[11px]" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+                  <span className={`nx-pill ${b.status === "success" ? "success" : "error"}`} style={{ fontSize: 9.5 }}>{b.status}</span>
+                  <span className="font-semibold">v{b.previewVersion}</span>
+                  <span className="nx-muted">{b.durationMs}ms</span>
+                  <span className="nx-muted ml-auto">{new Date(b.createdAt).toLocaleString()}</span>
+                </div>
+              ))}
+              {!checksSummary.runs.length && <div className="py-2 text-[11px] nx-muted">No builds recorded yet.</div>}
+            </div>
+
+            <button className="nx-button sm primary mt-3 w-full justify-center" disabled={building} onClick={() => void runBuild()}>
+              {building ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />} Run build now
+            </button>
           </div>
         )}
       </aside>
