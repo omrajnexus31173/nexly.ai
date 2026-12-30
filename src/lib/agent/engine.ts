@@ -116,7 +116,7 @@ export async function runAgentSession(input: {
     }
     const buildProject = Object.keys(fileMap).length ? project : { ...project, previewVersion: 0 };
     let result = await runProjectBuild(buildProject, fileMap);
-    await emit({ type: "build", message: result.output, data: { status: result.status, diagnostics: result.diagnostics } });
+    await emit({ type: "build", message: result.output, data: { status: result.status, diagnostics: result.diagnostics, previewStored: result.previewStored ?? false, previewVersion: result.previewVersion } });
     if (result.status === "failed" && Object.keys(fileMap).length) {
       await emit({ type: "status", message: "Build error detected. Saving recovery checkpoint and diagnosing compiler output..." });
       await createCheckpoint(userId, projectId, "Before automated build repair", "failed");
@@ -126,13 +126,16 @@ export async function runAgentSession(input: {
       if (repaired.changedPaths.length) {
         await saveFileMap(projectId, fileMap);
         result = await runProjectBuild(buildProject, fileMap);
-        await emit({ type: "build", message: `Correction attempt:\n${result.output}`, data: { status: result.status, diagnostics: result.diagnostics } });
+        await emit({ type: "build", message: `Correction attempt:\n${result.output}`, data: { status: result.status, diagnostics: result.diagnostics, previewStored: result.previewStored ?? false, previewVersion: result.previewVersion } });
       }
     }
     const persisted = await persistBuildResult(userId, projectId, result);
     project = persisted.project || project;
+    const previewNote = result.previewStored === false
+      ? "Preview artifact storage is unavailable right now; the preview will be regenerated from source files when opened."
+      : "Preview is ready in the Live Preview tab.";
     responseText = result.status === "success"
-      ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged files: ${[...changedPaths].join(", ") || "build verification only"}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} Preview is ready in the Live Preview tab.`
+      ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged files: ${[...changedPaths].join(", ") || "build verification only"}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
       : `Build failed during isolated compilation. Diagnostics:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo successful preview was published. Inspect the Terminal panel.`;
     modelLabel = "NEXLY Local Architect";
     await emit({ type: "final", message: responseText });

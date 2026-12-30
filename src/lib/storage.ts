@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -108,7 +109,16 @@ export class LocalArtifactStorage implements ArtifactStorage {
   async putPreview(userId: string, projectId: string, version: number, html: string): Promise<void> {
     const destination = this.resolveKey(userId, projectId, version);
     await fs.mkdir(path.dirname(destination), { recursive: true });
-    await fs.writeFile(destination, html, "utf8");
+    // Atomic replace: write to a sibling temp file, then rename over the
+    // destination so a crash mid-write can never leave a truncated artifact.
+    const tmp = `${destination}.tmp-${crypto.randomBytes(6).toString("hex")}`;
+    try {
+      await fs.writeFile(tmp, html, "utf8");
+      await fs.rename(tmp, destination);
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 
   async getPreview(userId: string, projectId: string, version: number): Promise<string | null> {

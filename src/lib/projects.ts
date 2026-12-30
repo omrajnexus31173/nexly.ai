@@ -75,16 +75,21 @@ export async function saveFileMap(projectId: string, fileMap: Record<string, str
   const existingPaths = new Set(existing.map((f) => f.path));
   const incomingPaths = new Set(Object.keys(fileMap));
   const toDelete = existing.filter((f) => !incomingPaths.has(f.path)).map((f) => f.id);
-  if (toDelete.length) {
-    await db.delete(projectFiles).where(inArray(projectFiles.id, toDelete));
-  }
-  for (const [path, content] of Object.entries(fileMap)) {
-    if (existingPaths.has(path)) {
-      await db.update(projectFiles).set({ content, updatedAt: new Date() }).where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, path)));
-    } else {
-      await db.insert(projectFiles).values({ projectId, path, content });
+  // Apply deletes+upserts atomically: a crash or concurrent write mid-save must
+  // never leave a project with a half-applied file set. (PostgreSQL remains the
+  // source of truth; callers checkpoint before patching for rollback.)
+  await db.transaction(async (tx) => {
+    if (toDelete.length) {
+      await tx.delete(projectFiles).where(inArray(projectFiles.id, toDelete));
     }
-  }
+    for (const [path, content] of Object.entries(fileMap)) {
+      if (existingPaths.has(path)) {
+        await tx.update(projectFiles).set({ content, updatedAt: new Date() }).where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, path)));
+      } else {
+        await tx.insert(projectFiles).values({ projectId, path, content });
+      }
+    }
+  });
 }
 
 export async function createCheckpoint(userId: string, projectId: string, label: string, buildStatus = "unknown") {

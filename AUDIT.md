@@ -174,3 +174,48 @@ No paid service was purchased or enabled; everything runs on the existing free-p
 2. First live app→Supabase (pooler + Storage REST) connection happens at deploy; verify preview persistence across instances then.
 3. Real credentials still needed for: GitHub/Vercel provider calls, AI providers, image-generation success path.
 4. Lifecycle TODO: prune old preview versions in `nexly-previews` (retained for rollback now); move rate limits to shared store at multi-instance scale.
+
+## Final integrity audit (2026-12-30)
+
+Scope: storage failure handling, preview persistence, DB consistency, serverless constraints, security. Fixes limited to defects in these areas; no features added, no UI changes, nothing deployed/merged, Supabase project/db/bucket/history preserved.
+
+### Defects found & fixed (each with test/probe evidence)
+1. **False-success risk in agent build reporting** — engine emitted build events without `previewStored` and the final message claimed "Preview is ready" whenever compilation succeeded, even if artifact storage failed. Fixed: build events now carry `previewStored` + `previewVersion` (both emit sites), final message distinguishes stored vs regenerate-on-open, `run_build` tool output states stored yes/no.
+2. **`saveFileMap` was non-transactional** — delete+upsert loop could leave a half-applied file set on crash/concurrent writes. Fixed: mutations now run in a single `db.transaction` (callers already checkpoint before patching).
+3. **Local adapter wrote artifacts non-atomically** — crash mid-write could truncate. Fixed: temp-file + `rename` atomic replace with cleanup on error.
+4. **Storage failure modes untested** — added 5 unit tests (37 total): PUT 401/403/404/500 all reject; PUT timeout/network (AbortError) propagates; failed PUT preserves the previous artifact byte-for-byte and leaves the new version absent; same-key retries overwrite idempotently (no duplicates); local writes leave no temp files and failed writes preserve prior artifacts.
+
+### Live probes (actual runs)
+- **Happy path:** build → `previewStored:true`, preview 200 (645,091-byte bundle).
+- **Concurrency:** two parallel builds of the same project both succeeded (`stored:true`), project files hash **unchanged** (builds never mutate sources), preview consistent. Note: both builds compute the same next version and write the same key (last-writer-wins, atomic replace, equivalent content from the same file snapshot); no corruption possible, pairing ambiguity only. Rebuild byte-differences are solely the esbuild banner comment containing the random temp-staging path — content identical.
+- **Cross-user:** another user's preview fetch → 404, no content leaked.
+- **Restart persistence:** preview SHA-256 identical before/after full app restart (`e60145e9…`); all versions v1–v5 retained; files hash unchanged; login/project state consistent.
+- **Broken-storage production instance** (bogus `SUPABASE_URL` + dummy key, port 3002): build honestly returned `compileStatus=success, previewStored=false` with WARNING in output (no false success); preview still served 200 by rebuilding from PostgreSQL (graceful degradation); `/api/settings/rls` served the SQL (4,317 bytes) proving `outputFileTracingIncludes` in the prod build; health OK. Probe instance stopped; probe users/artifacts cleaned from local dev DB.
+- **Bucket posture (live SQL):** `nexly-previews` `public=false`; **zero** storage.objects policies → anon/authenticated have no access at all; only the server-side service role (bypasses RLS) operates. Bucket empty (0 objects) — sandbox egress still blocks live REST uploads (see unverified).
+
+### Serverless constraints (verified against current Vercel docs, Dec 2026)
+- Duration (Fluid compute): Hobby default/max 300 s; Pro 300 s default / 800 s max / 1800 s extended beta. Our `maxDuration=300` is valid on **every** plan; typical builds ~1–2 s, provider calls capped at 15–90 s timeouts.
+- Memory: Fluid default 2 GB/1 vCPU (Hobby and Pro; Pro configurable to 4 GB) — ample for allowlist esbuild bundling of generated apps.
+- Request body 4.5 MB default; our largest payloads (attachments 4×20 KB, prompts ≤6000 chars) are far below.
+- Streaming/cancellation: agent SSE uses `AbortController` propagated into the engine; user Stop aborts generation; provider fetches have timeouts. If a function is killed at the duration cap mid-session, user messages, file patches and checkpoints already persisted remain durable; the in-flight assistant reply is lost (acceptable, documented).
+- Background-worker candidates (none implemented, none needed at current scale): very long multi-provider agent chains (>5 min), bulk checkpoint cleanup, large-project bundle compilations. Revisit if session durations grow.
+
+### Security re-checks
+- Service-role key: read only in `src/lib/storage.ts` factory; never `NEXT_PUBLIC_`, never logged (error messages carry HTTP status + ≤200-char storage error body, which do not echo credentials); HEAD-tree secret scan clean; only `.env.example` (placeholders) is committed; `.env.supabase.local` gitignored.
+- Path traversal: storage keys built from sanitized segments only; local adapter resolves + prefix-checks paths; preview route enforces DB ownership before any storage read.
+- Cross-tenant: preview 404 cross-user (live probe + E2E), RLS isolation (E2E + prior live Supabase probe).
+
+### Regression (after fixes, actual runs)
+`tsc` clean · `eslint` clean · unit tests **37/37** · `next build` **PASS** · live E2E **25/25 PASS** · mock integrations **5/5 PASS**. No skipped tests.
+
+### Confirmed working vs still unverified
+Confirmed: storage failure honesty + degradation, preview versioning/retention/ownership, restart persistence, concurrent-build safety, transactional file saves, prod-build file tracing, full regression suite.
+Unverified (unchanged, credential/network-bound): live Supabase Storage REST round-trip and app↔pooler connection from a reachable network (sandbox egress blocked); real GitHub/Vercel/AI-provider calls; image-generation success path; behavior under true multi-instance concurrency on Vercel (architecture is instance-safe by construction: DB truth + object storage + temp staging).
+
+### Exact deployment checklist (needs explicit approval)
+1. Decide source: deploy `arena/f40626c4-nexly-ai` (HEAD after this audit) directly, or approve merge to `main` first.
+2. Vercel: create/import project (framework Next.js, root as-is).
+3. Set env (Production + Preview): `DATABASE_URL` (Supabase pooler), `SECRET_ENCRYPTION_KEY`, `SESSION_SECRET`, `NEXT_PUBLIC_APP_URL` (deployed origin), `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` (dashboard values). Optional: GitHub/Vercel OAuth pair + callback URLs; AI provider keys.
+4. Deploy; smoke test: register → create project → build → preview loads → rebuild → preview updates → restart/redeploy → preview still loads (proves pooler + Storage paths live).
+5. Configure OAuth callback URLs in GitHub/Vercel apps to the deployed origin.
+6. Post-launch hygiene: prune old preview versions periodically; move rate limits to shared store when scaling beyond one instance.

@@ -69,6 +69,91 @@ describe("SupabaseArtifactStorage (stubbed fetch)", () => {
   });
 });
 
+describe("storage failure handling", () => {
+  const originalFetch = globalThis.fetch;
+  after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  function fakeStore() {
+    const objects = new Map<string, string>();
+    let putStatus = 200;
+    const stub = async (url: unknown, init?: RequestInit) => {
+      const tail = decodeURIComponent(String(url).split("/object/")[1] || "");
+      const key = tail.split("/").slice(1).join("/");
+      if (init?.method === "POST") {
+        if (putStatus !== 200) return new Response("storage error", { status: putStatus });
+        objects.set(key, String(init.body));
+        return new Response("ok", { status: 200 });
+      }
+      const value = objects.get(key);
+      return value === undefined ? new Response("not found", { status: 404 }) : new Response(value, { status: 200 });
+    };
+    return { objects, stub: stub as typeof fetch, setPutStatus: (s: number) => { putStatus = s; } };
+  }
+
+  it("rejects unauthorized, forbidden, and missing-bucket uploads (never false-succeeds)", async () => {
+    const storage = new SupabaseArtifactStorage("https://example.supabase.co", "k", "nexly-previews");
+    for (const status of [401, 403, 404, 500]) {
+      globalThis.fetch = (async () => new Response("no", { status })) as typeof fetch;
+      await assert.rejects(() => storage.putPreview("u", "p", 1, "x"), new RegExp(`HTTP ${status}`));
+    }
+  });
+
+  it("propagates timeouts and network errors instead of swallowing them", async () => {
+    const storage = new SupabaseArtifactStorage("https://example.supabase.co", "k", "nexly-previews");
+    globalThis.fetch = (async () => {
+      throw new DOMException("The operation was aborted due to timeout", "AbortError");
+    }) as typeof fetch;
+    await assert.rejects(() => storage.putPreview("u", "p", 1, "x"), /aborted/i);
+    await assert.rejects(() => storage.getPreview("u", "p", 1), /aborted/i);
+  });
+
+  it("keeps the previous artifact intact when an upload fails", async () => {
+    const fake = fakeStore();
+    globalThis.fetch = fake.stub;
+    const storage = new SupabaseArtifactStorage("https://example.supabase.co", "k", "nexly-previews");
+    await storage.putPreview("u1", "p1", 1, "<html>v1</html>");
+    fake.setPutStatus(500);
+    await assert.rejects(() => storage.putPreview("u1", "p1", 2, "<html>v2</html>"), /HTTP 500/);
+    assert.equal(await storage.getPreview("u1", "p1", 1), "<html>v1</html>");
+    assert.equal(await storage.getPreview("u1", "p1", 2), null);
+  });
+
+  it("retries of the same upload are idempotent (overwrite, no duplicates)", async () => {
+    const fake = fakeStore();
+    globalThis.fetch = fake.stub;
+    const storage = new SupabaseArtifactStorage("https://example.supabase.co", "k", "nexly-previews");
+    await storage.putPreview("u1", "p1", 1, "<html>same</html>");
+    await storage.putPreview("u1", "p1", 1, "<html>same</html>");
+    assert.equal(fake.objects.size, 1);
+    await storage.putPreview("u1", "p1", 1, "<html>updated</html>");
+    assert.equal(fake.objects.size, 1);
+    assert.equal(await storage.getPreview("u1", "p1", 1), "<html>updated</html>");
+  });
+
+  it("local writes are atomic (no temp leftovers) and failures preserve prior artifacts", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "nexly-storage-atomic-"));
+    const storage = new LocalArtifactStorage(root);
+    try {
+      await storage.putPreview("u1", "p1", 1, "<html>v1</html>");
+      const dir = path.join(root, "previews", "u1", "p1");
+      assert.deepEqual((await fs.readdir(dir)).sort(), ["v1.html"]);
+      await fs.chmod(dir, 0o500);
+      try {
+        await assert.rejects(() => storage.putPreview("u1", "p1", 2, "<html>v2</html>"));
+      } finally {
+        await fs.chmod(dir, 0o700);
+      }
+      assert.equal(await storage.getPreview("u1", "p1", 1), "<html>v1</html>");
+      assert.equal(await storage.getPreview("u1", "p1", 2), null);
+      assert.deepEqual((await fs.readdir(dir)).sort(), ["v1.html"]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("getArtifactStorage factory", () => {
   const saved = {
     url: process.env.SUPABASE_URL,
