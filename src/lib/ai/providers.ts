@@ -1,0 +1,357 @@
+import { and, eq } from "drizzle-orm";
+import { db } from "@/db";
+import { modelUsageLogs, providerCredentials, userSettings } from "@/db/schema";
+import { decryptSecret } from "@/lib/security";
+import { AGENT_TOOL_DEFINITIONS } from "@/lib/agent/tools";
+
+export type ProviderId = "local" | "openai" | "anthropic" | "gemini" | "deepseek";
+
+export interface ModelDescriptor {
+  id: string;
+  label: string;
+  provider: ProviderId;
+  codingScore: number;
+  reasoningScore: number;
+  contextWindow: number;
+  supportsTools: boolean;
+  supportsStreaming: boolean;
+  paid: boolean;
+  inputCostPerMillionUsd: number;
+  outputCostPerMillionUsd: number;
+}
+
+export const MODEL_REGISTRY: ModelDescriptor[] = [
+  { id: "nexly-local-architect", label: "NEXLY Local Architect (Deterministic)", provider: "local", codingScore: 5, reasoningScore: 5, contextWindow: 32000, supportsTools: true, supportsStreaming: true, paid: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0 },
+  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "gemini", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.3, outputCostPerMillionUsd: 2.5 },
+  { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", codingScore: 8, reasoningScore: 8, contextWindow: 128000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.27, outputCostPerMillionUsd: 1.1 },
+  { id: "gpt-4.1-mini", label: "GPT-4.1 Mini", provider: "openai", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.4, outputCostPerMillionUsd: 1.6 },
+  { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", provider: "anthropic", codingScore: 8, reasoningScore: 8, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 1.0, outputCostPerMillionUsd: 5.0 },
+  { id: "gpt-4.1", label: "GPT-4.1", provider: "openai", codingScore: 9, reasoningScore: 9, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 2.0, outputCostPerMillionUsd: 8.0 },
+  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", provider: "anthropic", codingScore: 10, reasoningScore: 10, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 3.0, outputCostPerMillionUsd: 15.0 },
+];
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  toolCallId?: string;
+  toolCalls?: ToolCallRequest[];
+}
+
+export interface ToolCallRequest {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface ProviderResponse {
+  text: string;
+  toolCalls: ToolCallRequest[];
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface ProviderAvailability {
+  provider: ProviderId;
+  configured: boolean;
+  source?: "environment" | "user_key";
+  enabled: boolean;
+  budgetCents: number;
+  spentCents: number;
+}
+
+function envKeyFor(provider: ProviderId): string | undefined {
+  switch (provider) {
+    case "openai": return process.env.OPENAI_API_KEY;
+    case "anthropic": return process.env.ANTHROPIC_API_KEY;
+    case "gemini": return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    case "deepseek": return process.env.DEEPSEEK_API_KEY;
+    default: return undefined;
+  }
+}
+
+export async function getProviderStatus(userId: string): Promise<{ availability: ProviderAvailability[]; allowPaidModels: boolean; monthlyBudgetCents: number }> {
+  const [settings, stored] = await Promise.all([
+    db.select().from(userSettings).where(eq(userSettings.userId, userId)).limit(1),
+    db.select().from(providerCredentials).where(eq(providerCredentials.userId, userId)),
+  ]);
+  const byProvider = new Map(stored.map((entry) => [entry.provider as ProviderId, entry]));
+  const availability: ProviderAvailability[] = (["openai", "anthropic", "gemini", "deepseek"] as ProviderId[]).map((provider) => {
+    const row = byProvider.get(provider);
+    const envKey = envKeyFor(provider);
+    return {
+      provider,
+      configured: Boolean(row?.apiKeyEncrypted || envKey),
+      source: row?.apiKeyEncrypted ? "user_key" : envKey ? "environment" : undefined,
+      enabled: row ? row.isEnabled && Boolean(row.apiKeyEncrypted || envKey) : Boolean(envKey),
+      budgetCents: row?.budgetCents ?? 0,
+      spentCents: row?.spentCents ?? 0,
+    };
+  });
+  return { availability, allowPaidModels: settings[0]?.allowPaidModels ?? false, monthlyBudgetCents: settings[0]?.monthlyBudgetCents ?? 0 };
+}
+
+function estimateCostCents(model: ModelDescriptor, inputTokens: number, outputTokens: number): number {
+  if (!model.paid) return 0;
+  const usd = (inputTokens * model.inputCostPerMillionUsd + outputTokens * model.outputCostPerMillionUsd) / 1_000_000;
+  return Math.max(1, Math.round(usd * 100));
+}
+
+async function resolveApiKey(userId: string, provider: ProviderId): Promise<string | null> {
+  const [row] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, provider))).limit(1);
+  if (row?.apiKeyEncrypted) {
+    if (!row.isEnabled) return null;
+    return decryptSecret(row.apiKeyEncrypted);
+  }
+  return envKeyFor(provider) || null;
+}
+
+interface CircuitState { failures: number; cooldownUntil: number }
+const circuitBreakers = new Map<string, CircuitState>();
+
+export function getCircuitState(modelId: string) {
+  const state = circuitBreakers.get(modelId);
+  if (!state) return { open: false, failures: 0 };
+  return { open: state.cooldownUntil > Date.now(), failures: state.failures, retryAfterSeconds: Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 1000)) };
+}
+
+export function recordModelFailure(modelId: string) {
+  const current = circuitBreakers.get(modelId) || { failures: 0, cooldownUntil: 0 };
+  current.failures += 1;
+  if (current.failures >= 3) current.cooldownUntil = Date.now() + 120_000;
+  circuitBreakers.set(modelId, current);
+}
+
+export function resetCircuitBreaker(modelId: string) {
+  circuitBreakers.delete(modelId);
+}
+
+export async function selectEligibleModels(userId: string, preference: string, taskComplexity: number): Promise<{ candidates: ModelDescriptor[]; reason?: string }> {
+  const status = await getProviderStatus(userId);
+  const [local, ...paidModels] = MODEL_REGISTRY;
+  const paidAuthorized = status.allowPaidModels && status.monthlyBudgetCents > 0;
+  const availableConfigured = paidModels.filter((model) => {
+    const info = status.availability.find((item) => item.provider === model.provider);
+    const circuit = getCircuitState(model.id);
+    return Boolean(info?.configured && info.enabled && !circuit.open);
+  });
+
+  if (preference === "local") return { candidates: [local] };
+  if (preference && preference !== "auto") {
+    const requested = MODEL_REGISTRY.find((m) => m.provider === preference || m.id === preference);
+    if (!requested) return { candidates: [], reason: `Unknown model preference: ${preference}` };
+    if (requested.provider === "local") return { candidates: [requested] };
+    const info = status.availability.find((item) => item.provider === requested.provider);
+    if (!info?.configured || !info.enabled) return { candidates: [], reason: `${requested.provider} is not configured or is disabled. Enable it in Settings.` };
+    if (!paidAuthorized) return { candidates: [], reason: `Paid AI calls are blocked. Enable paid usage and set a monthly budget in Settings first.` };
+    if (getCircuitState(requested.id).open) return { candidates: [], reason: `${requested.id} circuit breaker is temporarily open after repeated provider failures.` };
+    const [specific] = MODEL_REGISTRY.filter((m) => m.provider === requested.provider);
+    return { candidates: requested.id === specific.id ? [requested] : [requested, ...availableConfigured.filter((m) => m.provider !== requested.provider), local] };
+  }
+
+  if (!paidAuthorized || availableConfigured.length === 0) {
+    return {
+      candidates: [local],
+      reason: paidAuthorized && availableConfigured.length === 0 ? "No external provider credentials are configured; using the deterministic local architect." : undefined,
+    };
+  }
+
+  const weighted = availableConfigured
+    .filter((model) => {
+      const info = status.availability.find((item) => item.provider === model.provider);
+      const providerSpent = info?.spentCents ?? 0;
+      const providerBudget = info?.budgetCents ?? status.monthlyBudgetCents;
+      return providerSpent < status.monthlyBudgetCents && providerSpent < providerBudget;
+    })
+    .sort((a, b) => {
+      const scoreA = a.codingScore * (taskComplexity / 10 + 0.5) + a.reasoningScore * 0.4 + a.contextWindow / 1_000_000 - a.inputCostPerMillionUsd * 0.28;
+      const scoreB = b.codingScore * (taskComplexity / 10 + 0.5) + b.reasoningScore * 0.4 + b.contextWindow / 1_000_000 - b.inputCostPerMillionUsd * 0.28;
+      return scoreB - scoreA;
+    });
+  return { candidates: [...weighted, local] };
+}
+
+async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+  const baseUrl = (model.provider === "deepseek" ? process.env.NEXLY_DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1" : process.env.NEXLY_OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const tools = messages.some((m) => m.toolCalls) ? undefined : [
+    ...toolDefs.map((tool) => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.parameters } })),
+    { type: "function", function: { name: "submit_project_plan", description: "When in PLAN mode, submit a structured architecture plan.", parameters: { type: "object", properties: { summary: { type: "string" }, architecture: { type: "string" }, features: { type: "array", items: { type: "string" } }, risks: { type: "array", items: { type: "string" } } } } } },
+  ];
+  const response = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: model.id, messages: messages.map(({ role, content, toolCallId, toolCalls }) => role === "tool" ? { role, content, tool_call_id: toolCallId } : role === "assistant" && toolCalls ? { role, content, tool_calls: toolCalls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } })) } : { role, content }), tools, tool_choice: "auto", temperature: 0.2, max_tokens: 4096, stream: Boolean(onDelta) }),
+    signal: AbortSignal.timeout(90_000),
+  });
+  if (!response.ok) throw new Error(`${model.provider.toUpperCase()} HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
+  if (onDelta && response.headers.get("content-type")?.includes("text/event-stream")) {
+    const reader = response.body?.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let content = "";
+    const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+    let usage = { prompt_tokens: 0, completion_tokens: 0 };
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        const payload = line.slice(6);
+        if (payload === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(payload);
+          if (parsed.usage) usage = parsed.usage;
+          const delta = parsed.choices?.[0]?.delta;
+          if (delta?.content) { content += delta.content; onDelta(delta.content); }
+          for (const call of delta?.tool_calls || []) {
+            const current = toolCalls.get(call.index) || { id: call.id || `call_${call.index}`, name: "", arguments: "" };
+            current.id = call.id || current.id;
+            current.name += call.function?.name || "";
+            current.arguments += call.function?.arguments || "";
+            toolCalls.set(call.index, current);
+          }
+        } catch { /* partial SSE chunk */ }
+      }
+    }
+    return {
+      text: content,
+      toolCalls: [...toolCalls.values()].map((c) => ({ id: c.id, name: c.name, arguments: safeJsonParse(c.arguments) })),
+      inputTokens: usage.prompt_tokens,
+      outputTokens: usage.completion_tokens,
+    };
+  }
+  const data = await response.json();
+  const choice = data.choices?.[0];
+  const content = choice?.message?.content || "";
+  if (content && onDelta) onDelta(content);
+  return {
+    text: content,
+    toolCalls: (choice?.message?.tool_calls || []).map((call: { id: string; function: { name: string; arguments: string } }) => ({ id: call.id, name: call.function.name, arguments: safeJsonParse(call.function.arguments) })),
+    inputTokens: data.usage?.prompt_tokens || Math.ceil(JSON.stringify(messages).length / 4),
+    outputTokens: data.usage?.completion_tokens || Math.ceil(content.length / 4),
+  };
+}
+
+async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+  const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+  const conversation = messages.filter((m) => m.role !== "system").map((m) => {
+    if (m.role === "tool") return { role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: m.content }] };
+    if (m.role === "assistant" && m.toolCalls) return { role: "assistant", content: [{ type: "text", text: m.content || "Working" }, ...m.toolCalls.map((c) => ({ type: "tool_use", id: c.id, name: c.name, input: c.arguments }))] };
+    return { role: m.role, content: m.content };
+  });
+  const anthropicBase = (process.env.NEXLY_ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
+  const response = await fetch(`${anthropicBase}/v1/messages`, {
+    method: "POST",
+    headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: model.id, max_tokens: 4096, temperature: 0.2, system, messages: conversation, tools: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters })), stream: Boolean(onDelta) }),
+    signal: AbortSignal.timeout(90_000),
+  });
+  if (!response.ok) throw new Error(`Anthropic HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
+  if (onDelta && response.headers.get("content-type")?.includes("text/event-stream")) {
+    const reader = response.body?.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let content = "";
+    const calls = new Map<number, { id: string; name: string; json: string }>();
+    let inputTokens = 0;
+    let outputTokens = 0;
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        try {
+          const event = JSON.parse(line.slice(6));
+          if (event.type === "message_start") inputTokens = event.message?.usage?.input_tokens || 0;
+          if (event.type === "message_delta") outputTokens = event.usage?.output_tokens || 0;
+          if (event.type === "content_block_start" && event.content_block?.type === "tool_use") calls.set(event.index, { id: event.content_block.id, name: event.content_block.name, json: "" });
+          if (event.type === "content_block_delta") {
+            if (event.delta?.type === "text_delta") { content += event.delta.text; onDelta(event.delta.text); }
+            if (event.delta?.type === "input_json_delta" && calls.has(event.index)) calls.get(event.index)!.json += event.delta.partial_json || "";
+          }
+        } catch { /* partial chunk */ }
+      }
+    }
+    return { text: content, toolCalls: [...calls.values()].map((c) => ({ id: c.id, name: c.name, arguments: safeJsonParse(c.json) })), inputTokens, outputTokens };
+  }
+  const data = await response.json();
+  const contentBlocks = data.content || [];
+  const text = contentBlocks.filter((b: { type: string }) => b.type === "text").map((b: { text: string }) => b.text).join("\n");
+  if (text && onDelta) onDelta(text);
+  return {
+    text,
+    toolCalls: contentBlocks.filter((b: { type: string }) => b.type === "tool_use").map((b: { id: string; name: string; input: Record<string, unknown> }) => ({ id: b.id, name: b.name, arguments: b.input })),
+    inputTokens: data.usage?.input_tokens || 0,
+    outputTokens: data.usage?.output_tokens || 0,
+  };
+}
+
+async function callGemini(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+  const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+  const contents = messages.filter((m) => m.role !== "system").map((m) => {
+    if (m.role === "tool") return { role: "user", parts: [{ functionResponse: { name: m.toolCalls?.[0]?.name || "tool", response: { output: m.content.slice(0, 12000) } } }] };
+    if (m.role === "assistant" && m.toolCalls) return { role: "model", parts: [...(m.content ? [{ text: m.content }] : []), ...m.toolCalls.map((tc) => ({ functionCall: { name: tc.name, args: tc.arguments } }))] };
+    return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] };
+  });
+  const geminiBase = (process.env.NEXLY_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+  const response = await fetch(`${geminiBase}/v1beta/models/${model.id}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools: [{ functionDeclarations: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, parameters: { ...tool.parameters, type: "OBJECT" } })) }], generationConfig: { temperature: 0.2, maxOutputTokens: 4096 } }),
+    signal: AbortSignal.timeout(90_000),
+  });
+  if (!response.ok) throw new Error(`Gemini HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
+  const data = await response.json();
+  const parts = data.candidates?.[0]?.content?.parts || [];
+  const text = parts.filter((p: { text?: string }) => p.text).map((p: { text: string }) => p.text).join("\n");
+  if (text && onDelta) onDelta(text);
+  return {
+    text,
+    toolCalls: parts.filter((p: { functionCall?: { name: string; args: Record<string, unknown> } }) => p.functionCall).map((p: { functionCall: { name: string; args: Record<string, unknown> } }, i: number) => ({ id: p.functionCall.name + "-" + i, name: p.functionCall.name, arguments: p.functionCall.args || {} })),
+    inputTokens: data.usageMetadata?.promptTokenCount || 0,
+    outputTokens: data.usageMetadata?.candidatesTokenCount || 0,
+  };
+}
+
+function safeJsonParse(raw: string): Record<string, unknown> {
+  try { return JSON.parse(raw); } catch { return { raw }; }
+}
+
+export async function invokeModel(userId: string, projectId: string | null, model: ModelDescriptor, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS = [], onDelta?: (chunk: string) => void): Promise<ProviderResponse> {
+  if (model.provider === "local") {
+    const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content || "";
+    return { text: lastUser, toolCalls: [], inputTokens: 0, outputTokens: 0 };
+  }
+  const apiKey = await resolveApiKey(userId, model.provider);
+  if (!apiKey) throw new Error(`${model.provider} API key not configured`);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const result = model.provider === "anthropic" ? await callAnthropic(model, apiKey, messages, toolDefs, onDelta)
+        : model.provider === "gemini" ? await callGemini(model, apiKey, messages, toolDefs, onDelta)
+        : await callOpenAICompatible(model, apiKey, messages, toolDefs, onDelta);
+      resetCircuitBreaker(model.id);
+      const costCents = estimateCostCents(model, result.inputTokens, result.outputTokens);
+      await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents, status: "success" });
+      const [credential] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, model.provider))).limit(1);
+      if (credential) await db.update(providerCredentials).set({ spentCents: credential.spentCents + costCents, lastUsedAt: new Date(), lastError: null }).where(eq(providerCredentials.id, credential.id));
+      return result;
+    } catch (error) {
+      lastError = error;
+      const text = error instanceof Error ? error.message : String(error);
+      const retryable = /HTTP 429|HTTP 5\d\d|timeout|ECONNRESET|fetch failed/i.test(text);
+      await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: 0, outputTokens: 0, costCents: 0, status: "error", errorMessage: text.slice(0, 400) });
+      const [credential] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, model.provider))).limit(1);
+      if (credential) await db.update(providerCredentials).set({ lastError: text.slice(0, 300) }).where(eq(providerCredentials.id, credential.id));
+      if (!retryable || attempt === 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 750 * (attempt + 1)));
+    }
+  }
+  recordModelFailure(model.id);
+  throw lastError instanceof Error ? lastError : new Error("Model provider failed");
+}

@@ -1,0 +1,234 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { and, desc, eq } from "drizzle-orm";
+import * as esbuild from "esbuild";
+import { db } from "@/db";
+import { projectBuilds, projects, type Project } from "@/db/schema";
+import { getProjectFiles } from "@/lib/projects";
+import { safeProjectPath } from "@/lib/security";
+import type { BuildResult, Diagnostic, SupportedStack } from "@/lib/types";
+
+const ALLOWED_DEPENDENCIES = new Set(["react", "react-dom", "lucide-react"]);
+const APPROVED_PACKAGE_FILES: Record<string, string> = {
+  react: "react/index.js",
+  "react/jsx-runtime": "react/jsx-runtime.js",
+  "react/jsx-dev-runtime": "react/jsx-dev-runtime.js",
+  "react-dom": "react-dom/index.js",
+  "react-dom/client": "react-dom/client.js",
+  "lucide-react": "lucide-react/dist/esm/lucide-react.mjs",
+};
+const WORKSPACES_ROOT = path.join(process.cwd(), ".nexly-workspaces");
+const BUILDS_ROOT = path.join(process.cwd(), ".nexly-builds");
+
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function inlineJavaScript(code: string) {
+  return code.replace(/<\/script>/gi, "<\\/script>");
+}
+
+async function writeIsolatedWorkspace(projectId: string, fileMap: Record<string, string>) {
+  const safeId = projectId.replace(/[^a-zA-Z0-9-]/g, "");
+  const root = path.join(WORKSPACES_ROOT, safeId);
+  await fs.rm(root, { recursive: true, force: true });
+  await fs.mkdir(root, { recursive: true });
+  for (const [rawPath, content] of Object.entries(fileMap)) {
+    const clean = safeProjectPath(rawPath);
+    if (!clean) continue;
+    const destination = path.resolve(root, clean);
+    if (!destination.startsWith(path.resolve(root) + path.sep)) continue;
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    await fs.writeFile(destination, content, "utf8");
+  }
+  return root;
+}
+
+async function bundleReactWorkspace(root: string, stack: SupportedStack) {
+  const entry = stack === "next" ? path.join(root, "app/page.tsx") : path.join(root, "src/main.tsx");
+  let virtualEntry = entry;
+  if (stack === "next") {
+    virtualEntry = path.join(root, ".nexly-preview-entry.tsx");
+    const exists = await fs.stat(entry).catch(() => null);
+    if (!exists) throw new Error("app/page.tsx is required for a Next.js preview");
+    await fs.writeFile(
+      virtualEntry,
+      `import React from "react";\nimport { createRoot } from "react-dom/client";\nimport Page from "./app/page.tsx";\nimport "./app/globals.css";\ncreateRoot(document.getElementById("root")!).render(<React.StrictMode><Page /></React.StrictMode>);\n`,
+      "utf8"
+    );
+  }
+  const result = await esbuild.build({
+    entryPoints: [virtualEntry],
+    outdir: path.join(root, ".nexly-preview-output"),
+    bundle: true,
+    write: false,
+    format: "iife",
+    platform: "browser",
+    target: ["es2020"],
+    jsx: "automatic",
+    jsxImportSource: "react",
+    metafile: true,
+    nodePaths: [path.join(process.cwd(), "node_modules")],
+    define: { "process.env.NODE_ENV": '"production"' },
+    plugins: [
+      {
+        name: "nexly-allowlist",
+        setup(build) {
+          build.onResolve({ filter: /^[^./]/ }, (args) => {
+            if (args.importer.includes(`${path.sep}node_modules${path.sep}`)) return undefined;
+            const packageName = args.path.startsWith("@") ? args.path.split("/").slice(0, 2).join("/") : args.path.split("/")[0];
+            const relativeEntry = APPROVED_PACKAGE_FILES[args.path];
+            if (!ALLOWED_DEPENDENCIES.has(packageName) || !relativeEntry) {
+              return { errors: [{ text: `Import "${args.path}" is not in the approved preview sandbox (react, react-dom, lucide-react only).` }] };
+            }
+            return { path: path.join(process.cwd(), "node_modules", relativeEntry) };
+          });
+        },
+      },
+    ],
+  });
+  const jsFile = result.outputFiles?.find((file) => file.path.endsWith(".js"));
+  const cssFile = result.outputFiles?.find((file) => file.path.endsWith(".css"));
+  const js = jsFile?.text ?? "";
+  const css = cssFile?.text ?? "";
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>NEXLY Live Preview</title><style>${css.replace(/<\/style>/gi, "<\\/style>")}</style></head><body><div id="root"></div><script>${inlineJavaScript(js)}</script></body></html>`;
+}
+
+async function assembleStaticHtml(fileMap: Record<string, string>, stack: SupportedStack): Promise<string> {
+  if (stack === "html") {
+    let html = fileMap["index.html"] || "<!doctype html><html><body><h1>Preview not yet generated</h1></body></html>";
+    const css = fileMap["styles.css"] ? `<style>${fileMap["styles.css"].replace(/<\/style>/gi, "<\\/style>")}</style>` : "";
+    const js = fileMap["app.js"] ? `<script>${inlineJavaScript(fileMap["app.js"])}</script>` : "";
+    if (fileMap["styles.css"]) html = html.replace(/<link[^>]+styles\.css[^>]*\/?>/i, css);
+    else html = html.replace(/<\/head>/i, `${css}</head>`);
+    if (fileMap["app.js"]) html = html.replace(/<script[^>]+app\.js[^>]*><\/script>/i, js);
+    else html = html.replace(/<\/body>/i, `${js}</body>`);
+    if (fileMap["app.js"]) new Function(fileMap["app.js"]);
+    return html;
+  }
+  if (stack === "node") {
+    const html = fileMap["public/index.html"] || "<!doctype html><html><body><h1>Node.js service</h1></body></html>";
+    if (fileMap["server/index.mjs"]) {
+      await esbuild.transform(fileMap["server/index.mjs"], { loader: "js", target: "node20" });
+    }
+    return html;
+  }
+  throw new Error("Unsupported preview stack");
+}
+
+function validateDependencies(fileMap: Record<string, string>): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const pkgRaw = fileMap["package.json"];
+  if (!pkgRaw) return diagnostics;
+  try {
+    const pkg = JSON.parse(pkgRaw) as { dependencies?: Record<string, string> };
+    for (const dep of Object.keys(pkg.dependencies || {})) {
+      if (!ALLOWED_DEPENDENCIES.has(dep)) {
+        diagnostics.push({ file: "package.json", message: `Dependency "${dep}" is not installed in the isolated execution sandbox`, severity: "warning" });
+      }
+    }
+  } catch (error) {
+    diagnostics.push({ file: "package.json", message: `Invalid package.json: ${error instanceof Error ? error.message : String(error)}`, severity: "error" });
+  }
+  return diagnostics;
+}
+
+export async function runProjectBuild(project: Project, fileMapOverride?: Record<string, string>): Promise<BuildResult> {
+  const startTime = Date.now();
+  const files = fileMapOverride ?? Object.fromEntries((await getProjectFiles(project.id)).map((f) => [f.path, f.content]));
+  const diagnostics: Diagnostic[] = [];
+  const logs: string[] = [`[nexly/builder] Stack: ${project.stack}`, `[nexly/builder] Files: ${Object.keys(files).length}`];
+  const stack = project.stack as SupportedStack;
+
+  if (!Object.keys(files).length) {
+    return { status: "failed", output: "Project has no source files.", diagnostics: [{ message: "No source files found", severity: "error" }], durationMs: Date.now() - startTime, previewVersion: project.previewVersion };
+  }
+
+  diagnostics.push(...validateDependencies(files));
+  let previewHtml: string | undefined;
+  const root = await writeIsolatedWorkspace(project.id, files);
+  logs.push(`[nexly/builder] Workspace isolated: .nexly-workspaces/${project.id.replace(/[^a-zA-Z0-9-]/g, "")}`);
+
+  try {
+    if (stack === "react" || stack === "next") {
+      logs.push("[nexly/builder] Bundling browser application with esbuild (no network, no shell commands)...");
+      previewHtml = await bundleReactWorkspace(root, stack);
+      logs.push(`[nexly/builder] Bundle complete: ${(Buffer.byteLength(previewHtml) / 1024).toFixed(1)} KB HTML`);
+    } else if (stack === "html" || stack === "node") {
+      logs.push("[nexly/builder] Validating static assets and JavaScript syntax...");
+      previewHtml = await assembleStaticHtml(files, stack);
+      logs.push(`[nexly/builder] Preview artifact assembled: ${(Buffer.byteLength(previewHtml) / 1024).toFixed(1)} KB`);
+    } else {
+      throw new Error(`Unsupported stack: ${stack}`);
+    }
+    if (diagnostics.some((d) => d.severity === "error")) {
+      return { status: "failed", output: logs.join("\n"), diagnostics, durationMs: Date.now() - startTime, previewVersion: project.previewVersion };
+    }
+    const nextVersion = project.previewVersion + 1;
+    const safeId = project.id.replace(/[^a-zA-Z0-9-]/g, "");
+    const buildDir = path.join(BUILDS_ROOT, safeId);
+    await fs.mkdir(buildDir, { recursive: true });
+    await fs.writeFile(path.join(buildDir, "index.html"), previewHtml, "utf8");
+    logs.push(`[nexly/builder] Build successful in ${Date.now() - startTime}ms · preview v${nextVersion}`);
+    return { status: "success", output: logs.join("\n"), diagnostics, durationMs: Date.now() - startTime, previewVersion: nextVersion, previewHtml };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logs.push(`[nexly/builder] ERROR: ${message}`);
+    const errObject = error as { errors?: Array<{ text: string; location?: { file: string; line: number } }> };
+    for (const item of errObject.errors || []) {
+      diagnostics.push({ file: item.location?.file?.replace(root, ""), line: item.location?.line, message: item.text, severity: "error" });
+      logs.push(`  ${item.location?.file?.replace(root, "") || "source"}:${item.location?.line || "?"} ${item.text}`);
+    }
+    if (!diagnostics.some((d) => d.severity === "error")) {
+      diagnostics.push({ message, severity: "error" });
+    }
+    return { status: "failed", output: logs.join("\n"), diagnostics, durationMs: Date.now() - startTime, previewVersion: project.previewVersion };
+  }
+}
+
+export async function persistBuildResult(userId: string, projectId: string, result: BuildResult) {
+  const [record] = await db
+    .insert(projectBuilds)
+    .values({
+      userId,
+      projectId,
+      status: result.status,
+      output: result.output,
+      diagnostics: result.diagnostics,
+      durationMs: result.durationMs,
+      previewVersion: result.previewVersion,
+    })
+    .returning();
+  const [updated] = await db
+    .update(projects)
+    .set({
+      lastBuildStatus: result.status,
+      previewVersion: result.previewVersion,
+      knownIssues: result.diagnostics.filter((d) => d.severity === "error").map((d) => d.message),
+      updatedAt: new Date(),
+    })
+    .where(and(eq(projects.id, projectId), eq(projects.userId, userId)))
+    .returning();
+  return { record, project: updated };
+}
+
+export async function getLatestPreviewHtml(projectId: string): Promise<string | null> {
+  const safeId = projectId.replace(/[^a-zA-Z0-9-]/g, "");
+  const htmlPath = path.join(BUILDS_ROOT, safeId, "index.html");
+  const html = await fs.readFile(htmlPath, "utf8").catch(() => null);
+  if (html) return html;
+  const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+  if (!project) return null;
+  const fileMap = Object.fromEntries((await getProjectFiles(projectId)).map((f) => [f.path, f.content]));
+  const result = await runProjectBuild(project, fileMap);
+  if (result.status === "success" && result.previewHtml) {
+    await persistBuildResult(project.userId, projectId, result);
+    return result.previewHtml;
+  }
+  return null;
+}
+
+export async function getRecentBuild(projectId: string) {
+  const [build] = await db.select().from(projectBuilds).where(eq(projectBuilds.projectId, projectId)).orderBy(desc(projectBuilds.createdAt)).limit(1);
+  return build ?? null;
+}

@@ -1,0 +1,82 @@
+import crypto from "node:crypto";
+import { db } from "@/db";
+import { auditLogs } from "@/db/schema";
+
+const ALGORITHM = "aes-256-gcm";
+
+function encryptionKey(): Buffer {
+  const secret = process.env.SECRET_ENCRYPTION_KEY || process.env.SESSION_SECRET || process.env.DATABASE_URL || "nexly-local-dev-fallback";
+  return crypto.scryptSync(secret, "nexly-credential-vault-v1", 32);
+}
+
+export function encryptSecret(value: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv(ALGORITHM, encryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+
+export function decryptSecret(payload: string): string {
+  const [ivPart, tagPart, dataPart] = payload.split(".");
+  if (!ivPart || !tagPart || !dataPart) throw new Error("Invalid encrypted credential");
+  const decipher = crypto.createDecipheriv(ALGORITHM, encryptionKey(), Buffer.from(ivPart, "base64url"));
+  decipher.setAuthTag(Buffer.from(tagPart, "base64url"));
+  return Buffer.concat([decipher.update(Buffer.from(dataPart, "base64url")), decipher.final()]).toString("utf8");
+}
+
+export function sha256(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+export function generateToken(bytes = 32): string {
+  return crypto.randomBytes(bytes).toString("base64url");
+}
+
+const FORBIDDEN_SEGMENTS = new Set(["node_modules", ".git", ".next", "dist", ".env", ".env.local", "secrets"]);
+const FORBIDDEN_FILES = new Set([".env", ".env.local", ".env.production", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]);
+
+export function safeProjectPath(input: string): string | null {
+  if (!input || typeof input !== "string" || input.length > 240) return null;
+  const normalized = input.replace(/\\/g, "/").replace(/^\/+/, "").trim();
+  if (!normalized || normalized.includes("\0") || normalized.includes("..") || normalized.startsWith("~")) return null;
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.some((part) => FORBIDDEN_SEGMENTS.has(part) || part.startsWith(".env") || part.startsWith(".") && part === ".git")) return null;
+  if (FORBIDDEN_FILES.has(parts[parts.length - 1].toLowerCase()) || parts.some((p) => p.toLowerCase().includes(".env."))) return null;
+  return parts.join("/");
+}
+
+export function isDestructivePath(path: string): boolean {
+  return ["package.json", "index.html", "src/main.tsx", "src/App.tsx", "vite.config.ts"].includes(path);
+}
+
+// In-memory sliding-window limiter. For multi-instance production use a shared Redis/Postgres store.
+const buckets = new Map<string, { count: number; resetAt: number }>();
+export function rateLimit(key: string, limit = 30, windowMs = 60_000): { allowed: boolean; retryAfter: number } {
+  const now = Date.now();
+  const current = buckets.get(key);
+  if (!current || current.resetAt < now) {
+    buckets.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, retryAfter: 0 };
+  }
+  if (current.count >= limit) {
+    return { allowed: false, retryAfter: Math.ceil((current.resetAt - now) / 1000) };
+  }
+  current.count++;
+  return { allowed: true, retryAfter: 0 };
+}
+
+export async function recordAudit(userId: string | null, projectId: string | null, action: string, details: Record<string, unknown> = {}) {
+  try {
+    await db.insert(auditLogs).values({ userId, projectId, action, details });
+  } catch (error) {
+    console.error("Audit write failed", error);
+  }
+}
+
+export function apiErrorResponse(error: unknown): Response {
+  const status = typeof error === "object" && error !== null && "status" in error && typeof error.status === "number" ? error.status : 500;
+  const message = error instanceof Error ? error.message : "Unexpected server error";
+  if (status >= 500) console.error("API error:", error);
+  return Response.json({ error: message }, { status });
+}

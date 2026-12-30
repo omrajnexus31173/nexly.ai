@@ -1,0 +1,194 @@
+import { eq } from "drizzle-orm";
+import { db } from "@/db";
+import { projectInstructions, projects } from "@/db/schema";
+import { invokeModel, selectEligibleModels, type ChatMessage } from "@/lib/ai/providers";
+import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
+import { safeProjectPath } from "@/lib/security";
+import type { AgentEvent, OperatingMode } from "@/lib/types";
+import { persistBuildResult, runProjectBuild } from "./build";
+import { createDevelopmentPlan, createSpecification, generateProjectFiles, patchProjectFiles } from "./scaffold";
+import { AGENT_TOOL_DEFINITIONS, executeAgentTool } from "./tools";
+
+function instructionsHierarchy(project: Awaited<ReturnType<typeof db.query.projects.findFirst>>, instructions: Array<{ content: string }>) {
+  return [
+    "Priority 1 — Platform Security: never expose secrets, do not run shell commands on the host, do not overwrite user repositories without explicit authorization.",
+    "Priority 2 — Explicit Project Requirements: " + instructions.map((i) => i.content).join(" | "),
+    "Priority 3 — Approved Specification: " + JSON.stringify(project?.specification || {}),
+    "Priority 4 — Current Task: follow the user's latest request without silently changing stack or removing working functionality.",
+  ].join("\n");
+}
+
+function buildSystemPrompt(project: typeof projects.$inferSelect, instructions: Array<{ content: string }>, mode: OperatingMode) {
+  return `${instructionsHierarchy(project, instructions)}
+You are NEXLY's software engineering agent working on "${project.name}" (${project.stack} stack).
+Operating mode: ${mode.toUpperCase()}.
+${mode === "plan" ? "Do NOT modify files. Inspect project files as needed and produce a concise architecture roadmap." : ""}
+${mode === "chat" ? "Read-only mode. You may use get_project_context, list_files, read_file, and search_files. Do NOT modify files." : ""}
+${mode === "build" ? "Inspect existing files first. Preserve existing functionality. Use read_file/list_files before create_file/edit_file. Execute run_build at the end and report verified status only." : ""}
+Keep generated code self-contained for browser preview: approved dependencies are react, react-dom, lucide-react. Do not invent test or deployment results.
+`;
+}
+
+function localChatResponse(project: typeof projects.$inferSelect, prompt: string, files: Record<string, string>, instructions: Array<{ content: string }>, knownIssues: string[]) {
+  const lower = prompt.toLowerCase();
+  const fileNames = Object.keys(files);
+  const fileMatch = fileNames.find((file) => lower.includes(file.toLowerCase()));
+  if (fileMatch) {
+    const content = files[fileMatch];
+    return `I inspected **${fileMatch}** (${content.split("\n").length} lines, ${(Buffer.byteLength(content) / 1024).toFixed(1)} KB).\n\n${content.slice(0, 900)}\n\n${content.length > 900 ? "Use the Code view to inspect the full file, or connect an AI provider in Settings for line-by-line architectural explanations." : ""}`;
+  }
+  if (/issue|error|bug|diagnos|fix/.test(lower)) {
+    return knownIssues.length
+      ? `Current build diagnostics (${knownIssues.length}):\n${knownIssues.map((issue) => `- ${issue}`).join("\n")}\n\nLast verified build: **${project.lastBuildStatus}**. Switch to Build mode to apply an automated correction and re-run the isolated build.`
+      : `I inspected ${fileNames.length} project files. There are currently no recorded compiler errors (last build: **${project.lastBuildStatus}**). I won't invent issues that are not present.`;
+  }
+  const spec = project.specification as { coreFeatures?: string[]; dataModel?: string[]; integrations?: string[] };
+  return `## ${project.name} — Project Context\n- **Stack:** ${project.stack.toUpperCase()} · **Files:** ${fileNames.length}\n- **Primary files:** ${fileNames.slice(0, 5).join(", ") || "none"}\n- **Active instructions:** ${instructions.length}\n- **Verified build status:** ${project.lastBuildStatus}\n- **Repository:** ${project.repositoryFullName || "not linked"}\n- **Deployment:** ${project.deploymentState} ${project.deploymentUrl ? `(${project.deploymentUrl})` : ""}\n\n**Planned capabilities:** ${(spec.coreFeatures || []).slice(0, 5).join(", ") || "Not defined yet"}.\n\nFor open-ended architecture discussions beyond deterministic inspection, add your own API key in Settings and authorize paid model usage with a monthly budget. NEXLY never makes paid API calls silently.`;
+}
+
+export async function runAgentSession(input: {
+  userId: string;
+  projectId: string;
+  prompt: string;
+  mode: OperatingMode;
+  preference: string;
+  onEvent: (event: AgentEvent) => Promise<void> | void;
+}) {
+  const { userId, projectId, prompt, mode, preference, onEvent } = input;
+  let [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+  if (!project || project.userId !== userId) throw new Error("Project not found");
+  const [files, instructions] = await Promise.all([
+    getProjectFiles(projectId),
+    db.select().from(projectInstructions).where(eq(projectInstructions.projectId, projectId)),
+  ]);
+  const activeInstructions = instructions.filter((i) => i.isActive);
+  let fileMap = Object.fromEntries(files.map((f) => [f.path, f.content]));
+  const changedPaths = new Set<string>();
+  let fallbackFrom: string | undefined;
+  let modelLabel = "NEXLY Local Architect";
+  let responseText = "";
+  let patchSummary = "";
+  const events: AgentEvent[] = [];
+  const emit = async (event: AgentEvent) => { events.push(event); await onEvent(event); };
+
+  await emit({ type: "status", message: `Analyzing ${project.name} in ${mode.toUpperCase()} mode...` });
+  const complexity = Math.min(10, Math.max(3, Math.round(Object.keys(fileMap).length / 2 + prompt.length / 120)));
+  const selection = await selectEligibleModels(userId, preference, complexity);
+  let candidates = selection.candidates;
+  if (!candidates.length) {
+    await emit({ type: "error", message: selection.reason || "All eligible models are unavailable. Pausing safely without file changes." });
+    return { ok: false, message: selection.reason || "No eligible models available", events };
+  }
+
+  // Plan mode with local architect works deterministically and never touches source files.
+  if (candidates[0].provider === "local" && mode === "plan") {
+    const newSpec = createSpecification({ name: project.name, description: `${project.description}. Additional requirements: ${prompt}`, stack: (project.stack || "react") as "react" | "html" | "next" | "node", instructions: activeInstructions.map((i) => i.content) });
+    const newPlan = createDevelopmentPlan(newSpec);
+    await db.update(projects).set({ specification: newSpec as unknown as Record<string, unknown>, plan: newPlan, updatedAt: new Date() }).where(eq(projects.id, project.id));
+    responseText = `**Architecture plan ready for ${project.name}**\n\n${(newPlan.steps as Array<{ phase: string; title: string; details: string }>).map((s) => `${s.phase}. **${s.title}** — ${s.details}`).join("\n\n")}\n\nRisks: ${(newPlan.risks as string[]).join(" ")}\n\nReview this plan and switch to **Build mode** when ready. No source files were modified.`;
+    modelLabel = "NEXLY Local Architect (Plan)";
+    await emit({ type: "plan", message: "Architecture roadmap generated without changing files", data: newPlan });
+    await emit({ type: "final", message: responseText });
+  } else if (candidates[0].provider === "local" && mode === "build") {
+    await emit({ type: "model", message: "Running NEXLY Local Architect · deterministic file generator & compiler" });
+    if (!Object.keys(fileMap).length) {
+      await emit({ type: "tool", message: "Creating complete project structure from specification and persistent instructions" });
+      fileMap = generateProjectFiles({ name: project.name, description: `${project.description}\n${prompt}`, stack: (project.stack || "react") as "react" | "html" | "next" | "node", attachments: project.attachments, instructions: activeInstructions.map((i) => i.content) });
+      Object.keys(fileMap).forEach((p) => changedPaths.add(p));
+      await saveFileMap(projectId, fileMap);
+      await emit({ type: "diff", message: `Generated ${changedPaths.size} source files`, data: { paths: [...changedPaths] } });
+    } else {
+      const patcher = patchProjectFiles(fileMap, `${prompt}\n${activeInstructions.map((i) => i.content).join("\n")}`);
+      fileMap = patcher.files;
+      patchSummary = patcher.summary;
+      patcher.changedPaths.forEach((p) => changedPaths.add(p));
+      await emit({ type: "tool", message: patcher.summary });
+      if (changedPaths.size) {
+        await saveFileMap(projectId, fileMap);
+        await emit({ type: "diff", message: `Updated ${changedPaths.size} file(s)`, data: { paths: [...changedPaths] } });
+      }
+    }
+    const buildProject = Object.keys(fileMap).length ? project : { ...project, previewVersion: 0 };
+    let result = await runProjectBuild(buildProject, fileMap);
+    await emit({ type: "build", message: result.output, data: { status: result.status, diagnostics: result.diagnostics } });
+    if (result.status === "failed" && Object.keys(fileMap).length) {
+      await emit({ type: "status", message: "Build error detected. Saving recovery checkpoint and diagnosing compiler output..." });
+      await createCheckpoint(userId, projectId, "Before automated build repair", "failed");
+      const repaired = patchProjectFiles(fileMap, prompt, result.diagnostics);
+      fileMap = repaired.files;
+      repaired.changedPaths.forEach((p) => changedPaths.add(p));
+      if (repaired.changedPaths.length) {
+        await saveFileMap(projectId, fileMap);
+        result = await runProjectBuild(buildProject, fileMap);
+        await emit({ type: "build", message: `Correction attempt:\n${result.output}`, data: { status: result.status, diagnostics: result.diagnostics } });
+      }
+    }
+    const persisted = await persistBuildResult(userId, projectId, result);
+    project = persisted.project || project;
+    responseText = result.status === "success"
+      ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged files: ${[...changedPaths].join(", ") || "build verification only"}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} Preview is ready in the Live Preview tab.`
+      : `Build failed during isolated compilation. Diagnostics:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo successful preview was published. Inspect the Terminal panel.`;
+    modelLabel = "NEXLY Local Architect";
+    await emit({ type: "final", message: responseText });
+  } else if (candidates[0].provider === "local" && mode === "chat") {
+    await emit({ type: "model", message: "NEXLY Local Architect · inspecting project files (read-only)" });
+    responseText = localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []);
+    await emit({ type: "final", message: responseText });
+  } else {
+    const messages: ChatMessage[] = [
+      { role: "system", content: buildSystemPrompt(project, activeInstructions, mode) },
+      { role: "user", content: `Task: ${prompt}\n\nCurrent file list: ${Object.keys(fileMap).join(", ")}\n${mode === "plan" ? "Inspect files and respond with an architecture plan. Do not edit files." : mode === "chat" ? "Inspect files and answer without editing." : "Inspect relevant files first, then make targeted edits with tools and run_build."}` },
+    ];
+    let completed = false;
+    for (const candidate of candidates) {
+      if (candidate.provider === "local") continue;
+      modelLabel = `${candidate.label}`;
+      await emit({ type: "model", message: `Selected ${candidate.label}${fallbackFrom ? ` (fallback from ${fallbackFrom})` : ""}` });
+      try {
+        for (let turn = 0; turn < 6; turn++) {
+          const providerResponse = await invokeModel(userId, projectId, candidate, messages, AGENT_TOOL_DEFINITIONS, () => { /* SSE status streamed via events */ });
+          if (providerResponse.text) responseText += providerResponse.text;
+          if (!providerResponse.toolCalls.length) {
+            if (mode === "plan") {
+              const newSpec = createSpecification({ name: project.name, description: `${project.description}\n${prompt}\n${providerResponse.text.slice(0, 400)}`, stack: project.stack as "react" | "html" | "next" | "node", instructions: activeInstructions.map((i) => i.content) });
+              const plan = createDevelopmentPlan(newSpec);
+              await db.update(projects).set({ plan, specification: newSpec as unknown as Record<string, unknown>, updatedAt: new Date() }).where(eq(projects.id, project.id));
+              await emit({ type: "plan", message: "External model plan saved", data: plan });
+            }
+            completed = true;
+            break;
+          }
+          messages.push({ role: "assistant", content: providerResponse.text || "Using tools", toolCalls: providerResponse.toolCalls });
+          for (const call of providerResponse.toolCalls) {
+            if (mode !== "build" && !["get_project_context", "list_files", "read_file", "search_files"].includes(call.name)) {
+              messages.push({ role: "tool", toolCallId: call.id, content: `Tool ${call.name} is disabled in ${mode} mode.` });
+              continue;
+            }
+            const result = await executeAgentTool(project, call.name, call.arguments);
+            if (result.changedPaths) result.changedPaths.forEach((p) => changedPaths.add(p));
+            await emit({ type: "tool", message: `${call.name}(${JSON.stringify(call.arguments).slice(0, 120)}) → ${result.ok ? "ok" : "error"}`, data: { tool: call.name, ok: result.ok } });
+            messages.push({ role: "tool", toolCallId: call.id, content: result.output.slice(0, 16_000) });
+          }
+        }
+        if (completed) break;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        fallbackFrom = fallbackFrom || candidate.id;
+        await emit({ type: "fallback", message: `${candidate.label} failed (${message.slice(0, 220)}). Switching to next eligible model.` });
+        if (candidate.id === "nexly-local-architect") break;
+      }
+    }
+    if (!responseText && mode === "chat") {
+      responseText = localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []);
+      modelLabel = `NEXLY Local Architect (fallback from ${fallbackFrom || "external provider"})`;
+      await emit({ type: "fallback", message: "External providers unavailable. Falling back to NEXLY Local Architect read-only context analyzer." });
+    } else if (!responseText && changedPaths.size) {
+      responseText = `Applied changes to ${[...changedPaths].join(", ")} via ${modelLabel}.`;
+    } else if (!responseText) {
+      responseText = `All configured external providers failed${fallbackFrom ? ` (first failure: ${fallbackFrom})` : ""}. Task paused safely without claiming completion. Check provider status, rate limits, or budget in Settings, or select NEXLY Local Architect.`;
+    }
+    await emit({ type: "final", message: responseText });
+  }
+
+  return { ok: true, message: responseText, modelLabel, fallbackFrom, changedPaths: [...changedPaths], events };
+}
