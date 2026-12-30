@@ -3,7 +3,10 @@ import { execFileSync } from "node:child_process";
 import { Buffer } from "node:buffer";
 
 const BASE = process.env.NEXLY_TEST_BASE || "http://127.0.0.1:3000";
-const DB_URL = "postgresql://postgres:postgres@127.0.0.1:5432/app_db";
+const DB_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@127.0.0.1:5433/postgres";
+// Use the project's own pg driver instead of requiring a system psql binary.
+const { default: pg } = await import("pg");
+const pool = new pg.Pool({ connectionString: DB_URL });
 const results = [];
 function pass(name) { results.push(name); console.log(`PASS ${name}`); }
 
@@ -179,8 +182,13 @@ try {
   }
 
   // Verify PostgreSQL RLS enforces tenant isolation under least-privilege role.
-  const rlsScript = `BEGIN; SET LOCAL ROLE nexly_app; SELECT set_config('app.user_id', '${userAId}', true); SELECT 'A=' || count(*) FROM public.projects; SELECT set_config('app.user_id', '${userBId}', true); SELECT 'B=' || count(*) FROM public.projects; ROLLBACK;`;
-  const rlsOut = execFileSync("psql", [DB_URL, "-t", "-A", "-c", rlsScript], { encoding: "utf8" });
+  // Single multi-statement query: atomic through the pg driver and through
+  // socket-based dev databases (PGlite) that serialize per-connection sessions.
+  const rlsResult = await pool.query(
+    `BEGIN; SET LOCAL ROLE nexly_app; SELECT set_config('app.user_id', '${userAId}', true); SELECT count(*)::int AS c FROM public.projects; SELECT set_config('app.user_id', '${userBId}', true); SELECT count(*)::int AS c FROM public.projects; ROLLBACK;`
+  );
+  const countResults = rlsResult.filter((r) => Array.isArray(r.rows) && r.rows[0] && "c" in r.rows[0]);
+  const rlsOut = `A=${countResults[0]?.rows[0].c} B=${countResults[1]?.rows[0].c}`;
   assert.match(rlsOut, new RegExp(`A=${projectsA.json.projects.length + 4}`));
   assert.match(rlsOut, /B=1/);
   pass("PostgreSQL RLS policies isolate projects under nexly_app role");
@@ -188,7 +196,8 @@ try {
   console.log(`\n${results.length} end-to-end security, agent, build, and database checks passed.`);
 } finally {
   try {
-    execFileSync("psql", [DB_URL, "-c", "delete from users where email like 'verify-%@nexly.test';"], { stdio: "ignore" });
+    await pool.query("delete from users where email like 'verify-%@nexly.test'");
     console.log("Cleaned up verification accounts.");
   } catch { /* cleanup best-effort */ }
+  await pool.end().catch(() => {});
 }
