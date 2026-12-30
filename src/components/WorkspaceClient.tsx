@@ -124,7 +124,19 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
     }
   }, [initialBundle.project.id, selectedPath]);
 
-  useEffect(() => { if (bundle.files.length && bundle.project.previewVersion > 0) loadPreview(); }, [bundle.project.previewVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!bundle.files.length || bundle.project.previewVersion === 0) return;
+    let cancelled = false;
+    fetch(`/api/preview/${initialBundle.project.id}?v=${Date.now()}`, { cache: "no-store" })
+      .then(async (res) => ({ ok: res.ok, html: await res.text() }))
+      .then(({ ok, html }) => {
+        if (cancelled) return;
+        setPreviewHtml(ok ? html : `<html><body style="font-family:sans-serif;padding:28px;color:#334155"><h3>Preview unavailable</h3><p>${html.replace(/</g, "&lt;").slice(0, 250)}</p></body></html>`);
+        setPreviewLoading(false);
+      })
+      .catch(() => { if (!cancelled) { setPreviewHtml("<html><body style='font-family:sans-serif;padding:28px'>Preview failed to load.</body></html>"); setPreviewLoading(false); } });
+    return () => { cancelled = true; };
+  }, [bundle.project.previewVersion, bundle.files.length, initialBundle.project.id]);
   useEffect(() => { if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight; }, [bundle.messages.length, agentEvents.length]);
 
   const latestBuild = bundle.builds[0];

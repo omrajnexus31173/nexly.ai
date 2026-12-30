@@ -53,7 +53,12 @@ export function GitHubModal({ project, onClose, onRefresh, notify }: ModalProps)
     } catch { /* ignore network issue */ }
   }, [project.id]);
 
-  useEffect(() => { fetch("/api/integrations/github").then((r) => r.json()).then((d) => setConnected(Boolean(d.connected))).catch(() => {}); loadHistory(); }, [loadHistory]);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/integrations/github").then((r) => r.json()).then((d) => { if (!cancelled) setConnected(Boolean(d.connected)); }).catch(() => {});
+    fetch(`/api/projects/${project.id}/github`).then((r) => (r.ok ? r.json() : null)).then((d) => { if (!cancelled && d) setHistory(d); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [project.id]);
 
   async function action(payload: Record<string, unknown>, success: string) {
     if (!authorized) { notify("Explicitly check the authorization box before modifying GitHub.", true); return; }
@@ -105,9 +110,16 @@ export function DeployModal({ project, onClose, onRefresh, notify }: ModalProps)
   }, [project.id]);
 
   useEffect(() => {
-    fetch("/api/integrations/vercel").then((r) => r.json()).then((d) => setConnected(Boolean(d.connected))).catch(() => {});
-    if (project.vercelDeploymentId) poll();
-  }, [project.vercelDeploymentId, poll]);
+    let cancelled = false;
+    fetch("/api/integrations/vercel").then((r) => r.json()).then((d) => { if (!cancelled) setConnected(Boolean(d.connected)); }).catch(() => {});
+    if (project.vercelDeploymentId) {
+      fetch(`/api/projects/${project.id}/deployments`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "refresh" }) })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (!cancelled && d) { setState(d.state || "not_deployed"); setLiveUrl(d.url || null); setLogs(d.events || []); } })
+        .catch(() => {});
+    }
+    return () => { cancelled = true; };
+  }, [project.id, project.vercelDeploymentId]);
 
   useEffect(() => {
     if (state !== "building") return;

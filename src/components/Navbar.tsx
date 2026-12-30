@@ -20,10 +20,10 @@ export function Navbar({ user }: { user: { name: string; email: string } | null 
     <div className="nx-container nx-nav-inner">
       <Brand />
       <nav className="nx-nav-links">
-        <a href="/#templates">Templates</a>
-        <a href="/#capabilities">Capabilities</a>
-        <a href="/#workflow">How it works</a>
-        <a href="/#integrations">Integrations</a>
+        <Link href="/#templates">Templates</Link>
+        <Link href="/#capabilities">Capabilities</Link>
+        <Link href="/#workflow">How it works</Link>
+        <Link href="/#integrations">Integrations</Link>
       </nav>
       <div className="flex items-center gap-2">
         <ThemeToggle />

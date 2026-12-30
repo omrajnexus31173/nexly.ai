@@ -11,7 +11,7 @@ import { connectVercelWithToken, deployToVercel, refreshVercelDeployment } from 
 import { runAgentSession } from "../src/lib/agent/engine";
 import { selectEligibleModels } from "../src/lib/ai/providers";
 
-const DB_URL = "postgresql://postgres:postgres@127.0.0.1:5432/app_db";
+const DB_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@127.0.0.1:5433/postgres";
 const mockState = { blobs: new Map<string, string>(), trees: new Map<string, unknown[]>(), commits: [] as Array<{ sha: string; tree: string; message: string }>, refs: new Map<string, string>(), vercelReady: false, aiMode: "success" as "success" | "fail", aiObservedSystems: [] as string[] };
 let counter = 1;
 

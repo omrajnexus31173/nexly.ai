@@ -5,8 +5,19 @@ import { auditLogs } from "@/db/schema";
 const ALGORITHM = "aes-256-gcm";
 
 function encryptionKey(): Buffer {
-  const secret = process.env.SECRET_ENCRYPTION_KEY || process.env.SESSION_SECRET || process.env.DATABASE_URL || "nexly-local-dev-fallback";
-  return crypto.scryptSync(secret, "nexly-credential-vault-v1", 32);
+  const explicit = process.env.SECRET_ENCRYPTION_KEY || process.env.SESSION_SECRET;
+  if (explicit) return crypto.scryptSync(explicit, "nexly-credential-vault-v1", 32);
+  // Production must configure a real secret: deriving the vault key from a
+  // guessable fallback would make every stored credential decryptable from
+  // the public source code. Local development keeps a deterministic fallback
+  // so `next dev` works with zero config; data encrypted under it must never
+  // be promoted to production.
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "SECRET_ENCRYPTION_KEY (or SESSION_SECRET) must be configured in production to encrypt stored credentials. See .env.example."
+    );
+  }
+  return crypto.scryptSync("nexly-local-dev-fallback", "nexly-credential-vault-v1", 32);
 }
 
 export function encryptSecret(value: string): string {
