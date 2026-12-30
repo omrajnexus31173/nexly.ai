@@ -6,7 +6,10 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.mts",
+    "db:dev": "node scripts/dev-db.mjs",
+    "db:push": "drizzle-kit push --force"
   },
   "dependencies": {
     "@types/bcryptjs": "^2.4.6",

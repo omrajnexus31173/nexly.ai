@@ -181,16 +181,76 @@ try {
     pass(`${stack.toUpperCase()} stack builds and serves actual preview`);
   }
 
+  // Independent conversations: create, scope messages, attachments, isolation.
+  const convList = await req(`/api/projects/${welcomeId}/conversations`, { cookie: cookieA });
+  assert.equal(convList.status, 200);
+  assert.ok(convList.json.conversations.length >= 1, "default conversation should exist");
+  const defaultConvId = convList.json.conversations[0].id;
+  const newConv = await req(`/api/projects/${welcomeId}/conversations`, { cookie: cookieA, method: "POST", body: { title: "Design pass" } });
+  assert.equal(newConv.status, 201);
+  const attachRes = await fetch(`${BASE}/api/projects/${welcomeId}/agent`, {
+    method: "POST",
+    headers: { Cookie: cookieA, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Summarize the attached note in one line.", mode: "chat", preference: "local", conversationId: newConv.json.conversation.id, attachments: [{ name: "note.txt", kind: "text", content: "The launch checklist must ship on Friday with the pricing page." }] }),
+  });
+  assert.equal(attachRes.status, 200);
+  await attachRes.text();
+  const bundleConv = await req(`/api/projects/${welcomeId}`, { cookie: cookieA });
+  const convMessages = bundleConv.json.messages.filter((m) => m.conversationId === newConv.json.conversation.id);
+  assert.ok(convMessages.some((m) => m.role === "user" && m.content.includes("Summarize the attached note")), "message scoped to new conversation");
+  assert.ok(convMessages.some((m) => m.role === "user" && Array.isArray(m.metadata?.attachments)), "attachment metadata persisted");
+  assert.ok(!bundleConv.json.messages.filter((m) => m.conversationId === defaultConvId).some((m) => m.content.includes("Summarize the attached note")), "conversations stay isolated");
+  pass("Independent conversations persist, scope messages, and carry attachments");
+
+  // Pinned projects round-trip.
+  const pinRes = await req(`/api/projects/${welcomeId}`, { cookie: cookieA, method: "PATCH", body: { isPinned: true } });
+  assert.equal(pinRes.status, 200);
+  assert.equal(pinRes.json.project.isPinned, true);
+  const listPinned = await req(`/api/projects`, { cookie: cookieA });
+  assert.ok(listPinned.json.projects.find((x) => x.id === welcomeId)?.isPinned === true);
+  await req(`/api/projects/${welcomeId}`, { cookie: cookieA, method: "PATCH", body: { isPinned: false } });
+  pass("Project pinning persists");
+
+  // Real PDF asset export + ownership scoping.
+  const pdfRes = await req(`/api/projects/${welcomeId}/assets`, { cookie: cookieA, method: "POST", body: { kind: "pdf" } });
+  assert.equal(pdfRes.status, 201, JSON.stringify(pdfRes.json));
+  const pdfAsset = pdfRes.json.asset;
+  assert.equal(pdfAsset.kind, "pdf");
+  const pdfBytes = await req(`/api/projects/${welcomeId}/assets/${pdfAsset.id}`, { cookie: cookieA });
+  assert.equal(pdfBytes.status, 200);
+  assert.ok(pdfBytes.text.startsWith("%PDF-"), "generated asset is a real PDF");
+  assert.ok(pdfBytes.text.trimEnd().endsWith("%%EOF"), "PDF trailer present");
+  const pdfForeign = await req(`/api/projects/${welcomeId}/assets/${pdfAsset.id}`, { cookie: cookieB });
+  assert.equal(pdfForeign.status, 404);
+  pass("PDF asset generates a real document and is owner-scoped");
+
+  // Image generation must refuse honestly without paid authorization/keys (no fake success).
+  const imgRes = await req(`/api/projects/${welcomeId}/assets`, { cookie: cookieA, method: "POST", body: { kind: "image", prompt: "a red cube" } });
+  assert.ok([403, 503].includes(imgRes.status), `expected honest gate refusal, got ${imgRes.status}`);
+  assert.ok(String(imgRes.json?.error || "").length > 10, "refusal explains required configuration");
+  pass("Image generation gates on paid authorization instead of fabricating results");
+
   // Verify PostgreSQL RLS enforces tenant isolation under least-privilege role.
+  // Expected counts from the superuser view (self-consistent regardless of
+  // how many projects earlier checks created).
+  const expectedRows = await pool.query(`SELECT user_id, count(*)::int AS c FROM public.projects WHERE user_id IN ('${userAId}', '${userBId}') GROUP BY user_id`);
+  const expectedFor = (uid) => expectedRows.rows.find((r) => r.user_id === uid)?.c ?? 0;
   // Single multi-statement query: atomic through the pg driver and through
   // socket-based dev databases (PGlite) that serialize per-connection sessions.
-  const rlsResult = await pool.query(
-    `BEGIN; SET LOCAL ROLE nexly_app; SELECT set_config('app.user_id', '${userAId}', true); SELECT count(*)::int AS c FROM public.projects; SELECT set_config('app.user_id', '${userBId}', true); SELECT count(*)::int AS c FROM public.projects; ROLLBACK;`
-  );
-  const countResults = rlsResult.filter((r) => Array.isArray(r.rows) && r.rows[0] && "c" in r.rows[0]);
-  const rlsOut = `A=${countResults[0]?.rows[0].c} B=${countResults[1]?.rows[0].c}`;
-  assert.match(rlsOut, new RegExp(`A=${projectsA.json.projects.length + 4}`));
-  assert.match(rlsOut, /B=1/);
+  // Retried a few times because the shared-session dev server can interleave
+  // app-pool queries into the harness transaction; real PostgreSQL isolates
+  // each connection and does not exhibit this.
+  let rlsOut = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rlsResult = await pool.query(
+      `BEGIN; SET LOCAL ROLE nexly_app; SELECT set_config('app.user_id', '${userAId}', true); SELECT count(*)::int AS c FROM public.projects; SELECT set_config('app.user_id', '${userBId}', true); SELECT count(*)::int AS c FROM public.projects; ROLLBACK;`
+    );
+    const countResults = rlsResult.filter((r) => Array.isArray(r.rows) && r.rows[0] && "c" in r.rows[0]);
+    rlsOut = `A=${countResults[0]?.rows[0].c} B=${countResults[1]?.rows[0].c}`;
+    if (rlsOut === `A=${expectedFor(userAId)} B=${expectedFor(userBId)}`) break;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  assert.match(rlsOut, new RegExp(`A=${expectedFor(userAId)} B=${expectedFor(userBId)}`));
   pass("PostgreSQL RLS policies isolate projects under nexly_app role");
 
   console.log(`\n${results.length} end-to-end security, agent, build, and database checks passed.`);

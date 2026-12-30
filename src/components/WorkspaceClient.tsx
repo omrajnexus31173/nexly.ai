@@ -2,35 +2,44 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   Bot,
   CheckCircle2,
   Code2,
   Download,
+  ExternalLink,
   Eye,
   FileCode2,
   FilePlus2,
+  FileText,
   FolderTree,
   GitBranch,
   History,
+  Image as ImageIcon,
   Layers,
-  ListChecks,
   Loader2,
+  LogOut,
   MessageSquare,
   Monitor,
+  Paperclip,
+  Pin,
   Play,
   Plus,
   RefreshCw,
   Rocket,
+  RotateCcw,
   Save,
+  Search,
   Send,
   Settings,
   Smartphone,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
-  View,
+  X,
   Zap,
 } from "lucide-react";
 import { Brand } from "./Brand";
@@ -40,17 +49,24 @@ import type { AgentEvent, OperatingMode } from "@/lib/types";
 
 export type WorkspaceFile = { id: string; path: string; content: string; updatedAt: string };
 export type WorkspaceInstruction = { id: string; content: string; category: string; priority: number; isActive: boolean; createdAt: string };
-export type WorkspaceMessage = { id: string; role: string; content: string; mode: string | null; providerUsed: string | null; modelUsed: string | null; createdAt: string };
+export type WorkspaceMessage = { id: string; role: string; content: string; mode: string | null; providerUsed: string | null; modelUsed: string | null; conversationId?: string | null; createdAt: string };
 export type WorkspaceBuild = { id: string; status: string; output: string; diagnostics: Array<{ file?: string; line?: number; message: string; severity: string }>; durationMs: number; previewVersion: number; createdAt: string };
+export type WorkspaceConversation = { id: string; title: string; createdAt: string; updatedAt: string };
+export type WorkspaceAsset = { id: string; kind: string; name: string; mime: string; prompt: string | null; sizeBytes: number; createdAt: string };
+export type WorkspaceProjectSummary = { id: string; name: string; status: string; lastBuildStatus: string; isPinned: boolean; updatedAt: string };
 
 type Bundle = {
-  project: WorkspaceProject;
+  project: WorkspaceProject & { isPinned?: boolean };
   files: WorkspaceFile[];
   instructions: WorkspaceInstruction[];
   messages: WorkspaceMessage[];
   builds: WorkspaceBuild[];
   checkpoints: Array<{ id: string; label: string; buildStatus: string; createdAt: string; fileCount: Array<{ path: string; content: string }> }>;
+  conversations?: WorkspaceConversation[];
+  assets?: WorkspaceAsset[];
 };
+
+type ComposerAttachment = { name: string; content: string; kind: string };
 
 function renderMarkdownLines(text: string) {
   return text.split("\n").map((line, index) => {
@@ -64,19 +80,26 @@ function renderMarkdownLines(text: string) {
   });
 }
 
-export function WorkspaceClient({ initialBundle, integrations, providerStatus }: {
+function fileExtension(path: string) {
+  const match = path.match(/\.([a-z0-9]+)$/i);
+  return match ? match[1].toLowerCase() : "";
+}
+
+export function WorkspaceClient({ initialBundle, allProjects: initialProjects, currentUser, integrations, providerStatus }: {
   initialBundle: Bundle;
+  allProjects: WorkspaceProjectSummary[];
+  currentUser: { id: string; name: string; email: string };
   integrations: { github: boolean; vercel: boolean };
   providerStatus: { configuredProviders: number; allowPaidModels: boolean; monthlyBudgetCents: number };
 }) {
+  const router = useRouter();
   const [bundle, setBundle] = useState<Bundle>(initialBundle);
+  const [allProjects, setAllProjects] = useState<WorkspaceProjectSummary[]>(initialProjects);
   const [selectedPath, setSelectedPath] = useState(initialBundle.files[0]?.path || "");
   const [draftContent, setDraftContent] = useState(initialBundle.files[0]?.content || "");
   const [dirty, setDirty] = useState(false);
-  const [leftTab, setLeftTab] = useState<"files" | "instructions" | "history">("files");
-  const [centerView, setCenterView] = useState<"preview" | "code">("preview");
-  const [chatTab, setChatTab] = useState<"chat" | "plan">("chat");
-  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat" | "files">("preview");
+  const [rightTab, setRightTab] = useState<"preview" | "code" | "files" | "terminal">("preview");
+  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat" | "files" | "nav">("chat");
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
   const [previewHtml, setPreviewHtml] = useState<string>("");
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -86,8 +109,7 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
   const [prompt, setPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentEvents, setAgentEvents] = useState<AgentEvent[]>([]);
-  const [terminalOpen, setTerminalOpen] = useState(true);
-  const [terminalExpanded, setTerminalExpanded] = useState(false);
+  const [streamingText, setStreamingText] = useState("");
   const [building, setBuilding] = useState(false);
   const [newFilePath, setNewFilePath] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
@@ -95,8 +117,28 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
   const [instructionCategory, setInstructionCategory] = useState("requirement");
   const [modal, setModal] = useState<"github" | "deploy" | "checkpoints" | null>(null);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
+  const [showPlan, setShowPlan] = useState(false);
+  const [navQuery, setNavQuery] = useState("");
+  const [fileQuery, setFileQuery] = useState("");
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [lastFailed, setLastFailed] = useState<{ prompt: string; mode: OperatingMode; attachments: ComposerAttachment[] } | null>(null);
+  const [lastChangedPaths, setLastChangedPaths] = useState<string[]>([]);
+  const [imagePrompt, setImagePrompt] = useState("");
+  const [assetBusy, setAssetBusy] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const quickPrompts = ["Explain the current architecture", "Switch accent to emerald green", "Add a customer feedback section", "Use a dark theme", "Rename the heading to Nova Studio"];
+
+  const sortedConversations = [...(bundle.conversations || [])].sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt));
+  const defaultConversationId = [...(bundle.conversations || [])].sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt))[0]?.id || null;
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(sortedConversations[0]?.id || null);
+  const activeConversation = sortedConversations.find((c) => c.id === activeConversationId) || null;
+  const visibleMessages = bundle.messages.filter((m) => {
+    if (activeConversationId && m.conversationId === activeConversationId) return true;
+    if (!m.conversationId && activeConversationId === defaultConversationId) return true;
+    return false;
+  });
 
   const notify = useCallback((message: string, error = false) => {
     setToast({ message, error });
@@ -106,15 +148,15 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
   const loadPreview = useCallback(async () => {
     setPreviewLoading(true);
     try {
-      const res = await fetch(`/api/preview/${initialBundle.project.id}?v=${Date.now()}&n=${previewNonce}`, { cache: "no-store" });
+      const res = await fetch(`/api/preview/${bundle.project.id}?v=${Date.now()}&n=${previewNonce}`, { cache: "no-store" });
       const html = await res.text();
       setPreviewHtml(res.ok ? html : `<html><body style="font-family:sans-serif;padding:28px;color:#334155"><h3>Preview unavailable</h3><p>${html.replace(/</g, "&lt;").slice(0, 250)}</p></body></html>`);
     } catch { setPreviewHtml("<html><body style='font-family:sans-serif;padding:28px'>Preview failed to load.</body></html>"); }
     finally { setPreviewLoading(false); }
-  }, [initialBundle.project.id, previewNonce]);
+  }, [bundle.project.id, previewNonce]);
 
   const refreshBundle = useCallback(async (keepDraft = false) => {
-    const res = await fetch(`/api/projects/${initialBundle.project.id}`, { cache: "no-store" });
+    const res = await fetch(`/api/projects/${bundle.project.id}`, { cache: "no-store" });
     if (!res.ok) return;
     const next: Bundle = await res.json();
     setBundle(next);
@@ -122,12 +164,12 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
       const nextFile = next.files.find((f) => f.path === selectedPath) || next.files[0];
       if (nextFile) { setSelectedPath(nextFile.path); setDraftContent(nextFile.content); setDirty(false); }
     }
-  }, [initialBundle.project.id, selectedPath]);
+  }, [bundle.project.id, selectedPath]);
 
   useEffect(() => {
     if (!bundle.files.length || bundle.project.previewVersion === 0) return;
     let cancelled = false;
-    fetch(`/api/preview/${initialBundle.project.id}?v=${Date.now()}`, { cache: "no-store" })
+    fetch(`/api/preview/${bundle.project.id}?v=${Date.now()}`, { cache: "no-store" })
       .then(async (res) => ({ ok: res.ok, html: await res.text() }))
       .then(({ ok, html }) => {
         if (cancelled) return;
@@ -136,17 +178,31 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
       })
       .catch(() => { if (!cancelled) { setPreviewHtml("<html><body style='font-family:sans-serif;padding:28px'>Preview failed to load.</body></html>"); setPreviewLoading(false); } });
     return () => { cancelled = true; };
-  }, [bundle.project.previewVersion, bundle.files.length, initialBundle.project.id]);
-  useEffect(() => { if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight; }, [bundle.messages.length, agentEvents.length]);
+  }, [bundle.project.previewVersion, bundle.files.length, bundle.project.id]);
+
+  useEffect(() => { if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight; }, [bundle.messages.length, agentEvents.length, streamingText]);
 
   const latestBuild = bundle.builds[0];
+  const assets = bundle.assets || [];
+  const planSteps = Array.isArray(bundle.project.plan?.steps) ? bundle.project.plan.steps as Array<{ phase: string; title: string; details: string; files?: string[] }> : [];
+  const specFeatures = Array.isArray(bundle.project.specification?.coreFeatures) ? bundle.project.specification.coreFeatures as string[] : [];
+  const activeInstructions = bundle.instructions.filter((i) => i.isActive).length;
+  const lineNumbers = draftContent.split("\n").map((_, i) => i + 1).join("\n");
+  const filteredProjects = allProjects.filter((p) => `${p.name} ${p.status}`.toLowerCase().includes(navQuery.toLowerCase()));
+  const pinnedProjects = filteredProjects.filter((p) => p.isPinned);
+  const filteredConversations = sortedConversations.filter((c) => c.title.toLowerCase().includes(navQuery.toLowerCase()));
+
+  function openRight(tab: "preview" | "code" | "files" | "terminal") {
+    setRightTab(tab);
+    if (tab === "preview" || tab === "code" || tab === "files") setMobileTab(tab);
+  }
+
   function selectFile(file: WorkspaceFile) {
     if (dirty && !window.confirm("Discard unsaved changes in the current file?")) return;
     setSelectedPath(file.path);
     setDraftContent(file.content);
     setDirty(false);
-    setCenterView("code");
-    setMobileTab("code");
+    openRight("code");
   }
 
   async function saveCurrentFile(autoBuild = false) {
@@ -169,7 +225,7 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
     setNewFilePath(""); setShowNewFile(false);
     await refreshBundle();
     const created = (data.files as WorkspaceFile[]).find((f) => f.path === path);
-    if (created) { setSelectedPath(created.path); setDraftContent(created.content); setDirty(false); setCenterView("code"); }
+    if (created) { setSelectedPath(created.path); setDraftContent(created.content); setDirty(false); openRight("code"); }
     notify(`Created ${path}`);
   }
 
@@ -185,7 +241,7 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
   async function runBuild() {
     if (dirty) await saveCurrentFile(false);
     setBuilding(true);
-    setTerminalOpen(true);
+    openRight("terminal");
     try {
       const res = await fetch(`/api/projects/${bundle.project.id}/build`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ checkpoint: false }) });
       const data = await res.json();
@@ -197,18 +253,45 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
     finally { setBuilding(false); }
   }
 
-  async function sendAgent(promptOverride?: string) {
-    const text = (promptOverride || prompt).trim();
+  async function handleComposerFiles(files: FileList | null) {
+    if (!files) return;
+    const next: ComposerAttachment[] = [];
+    for (const file of Array.from(files).slice(0, 4)) {
+      if (file.size > 250_000) { notify(`${file.name} exceeds the 250 KB attachment limit.`, true); continue; }
+      if (file.type.startsWith("image/")) {
+        next.push({ name: file.name, kind: "image", content: `[Image attached: ${file.name} (${(file.size / 1024).toFixed(1)} KB). Reference it by name in your request; connect an AI provider key in Settings for vision-capable models.]` });
+      } else {
+        const text = await file.text();
+        next.push({ name: file.name, kind: "text", content: text.slice(0, 18_000) });
+      }
+    }
+    if (next.length) setAttachments((current) => [...current, ...next].slice(0, 4));
+  }
+
+  async function sendAgent(promptOverride?: string, retryOf?: { prompt: string; mode: OperatingMode; attachments: ComposerAttachment[] }) {
+    const source = retryOf || { prompt: (promptOverride ?? prompt).trim(), mode, attachments };
+    const text = source.prompt.trim();
     if (!text || agentBusy) return;
+    const sendAttachments = retryOf ? source.attachments : attachments;
+    const sendMode = retryOf ? source.mode : mode;
     setAgentBusy(true);
-    setPrompt("");
-    setAgentEvents([{ type: "status", message: `Starting ${mode.toUpperCase()} session...` }]);
-    setChatTab("chat");
-    if (mode !== "plan") setMobileTab("chat");
-    const localMessages: WorkspaceMessage[] = [{ id: `local-user-${Date.now()}`, role: "user", content: text, mode, providerUsed: null, modelUsed: null, createdAt: new Date().toISOString() }];
+    setLastFailed(null);
+    if (!retryOf) setPrompt("");
+    setAttachments([]);
+    setStreamingText("");
+    setAgentEvents([{ type: "status", message: `Starting ${sendMode.toUpperCase()} session...` }]);
+    if (window.innerWidth <= 880) setMobileTab("chat");
+    const localMessages: WorkspaceMessage[] = [{ id: `local-user-${Date.now()}`, role: "user", content: text, mode: sendMode, providerUsed: null, modelUsed: null, conversationId: activeConversationId, createdAt: new Date().toISOString() }];
     setBundle((current) => ({ ...current, messages: [...current.messages, ...localMessages] }));
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const response = await fetch(`/api/projects/${bundle.project.id}/agent`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, mode, preference }) });
+      const response = await fetch(`/api/projects/${bundle.project.id}/agent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: text, mode: sendMode, preference, conversationId: activeConversationId || undefined, attachments: sendAttachments }),
+        signal: controller.signal,
+      });
       if (!response.ok || !response.body) {
         const err = await response.json().catch(() => ({ error: "Agent request failed" }));
         throw new Error(err.error || "Agent request failed");
@@ -217,6 +300,7 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
       const decoder = new TextDecoder();
       let buffer = "";
       let finalMessage = "";
+      let sawError = false;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -226,22 +310,42 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
         for (const line of lines) {
           if (!line.startsWith("data: ")) continue;
           try {
-            const event = JSON.parse(line.slice(6)) as AgentEvent & { ok?: boolean };
-            if (event.type === "status" || event.type === "model" || event.type === "tool" || event.type === "diff" || event.type === "build" || event.type === "fallback" || event.type === "error") {
+            const event = JSON.parse(line.slice(6)) as AgentEvent & { ok?: boolean; changedPaths?: string[] };
+            if (event.type === "delta") {
+              setStreamingText((current) => current + event.message);
+            } else if ((event.type as string) === "done") {
+              if (event.changedPaths?.length) setLastChangedPaths(event.changedPaths);
+            } else if (["status", "model", "tool", "diff", "build", "fallback", "error", "plan"].includes(event.type)) {
+              if (event.type === "error") sawError = true;
               setAgentEvents((current) => [...current.slice(-14), event]);
             }
             if (event.type === "final") {
               finalMessage = event.message;
-              setBundle((current) => ({ ...current, messages: [...current.messages.filter((m) => !m.id.startsWith("local-assistant-")), { id: `local-assistant-${Date.now()}`, role: "assistant", content: event.message, mode, providerUsed: null, modelUsed: null, createdAt: new Date().toISOString() }] }));
+              setStreamingText("");
+              setBundle((current) => ({ ...current, messages: [...current.messages.filter((m) => !m.id.startsWith("local-assistant-")), { id: `local-assistant-${Date.now()}`, role: "assistant", content: event.message, mode: sendMode, providerUsed: null, modelUsed: null, conversationId: activeConversationId, createdAt: new Date().toISOString() }] }));
             }
           } catch { /* partial SSE frame */ }
         }
       }
       await refreshBundle();
-      if (bundle.files.length > 0) { setPreviewNonce((n) => n + 1); loadPreview(); }
-      if (finalMessage) notify("Agent session complete");
-    } catch (err) { notify(err instanceof Error ? err.message : "Agent stopped", true); }
-    finally { setAgentBusy(false); }
+      if (bundle.files.length > 0 || finalMessage) { setPreviewNonce((n) => n + 1); loadPreview(); }
+      if (sawError) setLastFailed({ prompt: text, mode: sendMode, attachments: sendAttachments });
+      else if (finalMessage) notify("Agent session complete");
+    } catch (err) {
+      const aborted = err instanceof DOMException && err.name === "AbortError";
+      setStreamingText("");
+      setLastFailed({ prompt: text, mode: sendMode, attachments: sendAttachments });
+      notify(aborted ? "Generation stopped. Partial work already saved remains checkpointed — press Retry to continue." : err instanceof Error ? err.message : "Agent stopped", true);
+      await refreshBundle().catch(() => {});
+    } finally {
+      abortRef.current = null;
+      setAgentBusy(false);
+    }
+  }
+
+  function stopAgent() {
+    abortRef.current?.abort();
+    notify("Stopping generation…");
   }
 
   async function approvePlanAndBuild() {
@@ -249,6 +353,7 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
     if (!res.ok) { notify("Could not approve plan", true); return; }
     await refreshBundle();
     setMode("build");
+    setShowPlan(false);
     await sendAgent("Implement the approved architecture plan now. Generate all required source files and run an isolated build verification.");
   }
 
@@ -273,20 +378,95 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
     notify("Instruction removed");
   }
 
-  const planSteps = Array.isArray(bundle.project.plan?.steps) ? bundle.project.plan.steps as Array<{ phase: string; title: string; details: string; files?: string[] }> : [];
-  const specFeatures = Array.isArray(bundle.project.specification?.coreFeatures) ? bundle.project.specification.coreFeatures as string[] : [];
-  const activeInstructions = bundle.instructions.filter((i) => i.isActive).length;
-  const lineNumbers = draftContent.split("\n").map((_, i) => i + 1).join("\n");
+  async function newChat() {
+    const res = await fetch(`/api/projects/${bundle.project.id}/conversations`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: "New conversation" }) });
+    if (!res.ok) { notify("Could not create a new conversation", true); return; }
+    const data = await res.json();
+    await refreshBundle();
+    setActiveConversationId(data.conversation.id);
+    setAgentEvents([]);
+    setStreamingText("");
+    if (window.innerWidth <= 880) setMobileTab("chat");
+    notify("New conversation started — previous chats stay in the sidebar");
+  }
 
-  function selectMobileTab(tab: "preview" | "code" | "chat" | "files") {
+  async function deleteConversation(conversation: WorkspaceConversation) {
+    if (!window.confirm(`Delete conversation "${conversation.title}" and its messages? Project files are not affected.`)) return;
+    const res = await fetch(`/api/projects/${bundle.project.id}/conversations?conversationId=${conversation.id}`, { method: "DELETE" });
+    if (!res.ok) { notify("Could not delete conversation", true); return; }
+    await refreshBundle();
+    if (activeConversationId === conversation.id) setActiveConversationId(null);
+    notify("Conversation deleted");
+  }
+
+  async function renameConversation(conversation: WorkspaceConversation) {
+    const title = window.prompt("Rename conversation", conversation.title)?.trim();
+    if (!title || title === conversation.title) return;
+    const res = await fetch(`/api/projects/${bundle.project.id}/conversations`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: conversation.id, title }) });
+    if (!res.ok) { notify("Could not rename conversation", true); return; }
+    await refreshBundle();
+  }
+
+  async function togglePin(projectId: string, next: boolean) {
+    const res = await fetch(`/api/projects/${projectId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isPinned: next }) });
+    if (!res.ok) { notify("Could not update pin", true); return; }
+    setAllProjects((current) => current.map((p) => (p.id === projectId ? { ...p, isPinned: next } : p)));
+    if (projectId === bundle.project.id) await refreshBundle(true);
+  }
+
+  async function logout() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    router.push("/");
+    router.refresh();
+  }
+
+  async function generateImage() {
+    const text = imagePrompt.trim();
+    if (!text || assetBusy) return;
+    setAssetBusy("image");
+    try {
+      const res = await fetch(`/api/projects/${bundle.project.id}/assets`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "image", prompt: text }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Image generation failed");
+      setImagePrompt("");
+      await refreshBundle();
+      notify(`Image generated with ${data.asset.provider || "provider"} and saved to project assets`);
+    } catch (err) { notify(err instanceof Error ? err.message : "Image generation failed", true); }
+    finally { setAssetBusy(null); }
+  }
+
+  async function generatePdf() {
+    if (assetBusy) return;
+    setAssetBusy("pdf");
+    try {
+      const res = await fetch(`/api/projects/${bundle.project.id}/assets`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "pdf" }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "PDF export failed");
+      await refreshBundle();
+      notify("PDF project report generated — download it from Assets below");
+    } catch (err) { notify(err instanceof Error ? err.message : "PDF export failed", true); }
+    finally { setAssetBusy(null); }
+  }
+
+  function selectMobileTab(tab: "preview" | "code" | "chat" | "files" | "nav") {
     setMobileTab(tab);
-    if (tab === "preview" || tab === "code") setCenterView(tab);
-    if (tab === "chat") setChatTab("chat");
+    if (tab === "preview" || tab === "code" || tab === "files") setRightTab(tab);
+  }
+
+  const fileGroups = new Map<string, WorkspaceFile[]>();
+  for (const file of bundle.files.filter((f) => f.path.toLowerCase().includes(fileQuery.toLowerCase()))) {
+    const group = file.path.includes("/") ? file.path.split("/").slice(0, -1).join("/") : "(root)";
+    fileGroups.set(group, [...(fileGroups.get(group) || []), file]);
   }
 
   return <div className="ws-shell">
     <header className="ws-topbar">
-      <div className="flex min-w-0 items-center gap-2.5"><Link href="/dashboard" className="nx-button sm ghost" style={{ padding: 6 }} title="Dashboard"><ArrowLeft size={16} /></Link><div className="ws-hide-mobile"><Brand compact href="/dashboard" /></div><span className="hidden text-[12px] sm:inline" style={{ color: "var(--border)" }}>/</span><strong className="truncate text-[13.5px]">{bundle.project.name}</strong><span className={`nx-pill hidden md:inline-flex ${bundle.project.lastBuildStatus === "success" ? "success" : bundle.project.lastBuildStatus === "failed" ? "error" : "warning"}`}>{bundle.project.lastBuildStatus === "success" ? `Built v${bundle.project.previewVersion}` : bundle.project.lastBuildStatus === "failed" ? "Build issue" : "Draft"}</span></div>
+      <div className="flex min-w-0 items-center gap-2.5">
+        <Link href="/dashboard" className="nx-button sm ghost" style={{ padding: 6 }} title="Dashboard"><ArrowLeft size={16} /></Link>
+        <span className="hidden text-[12px] sm:inline" style={{ color: "var(--border)" }}>/</span>
+        <strong className="truncate text-[13.5px]">{bundle.project.name}</strong>
+        <span className={`nx-pill hidden md:inline-flex ${bundle.project.lastBuildStatus === "success" ? "success" : bundle.project.lastBuildStatus === "failed" ? "error" : "warning"}`}>{bundle.project.lastBuildStatus === "success" ? `Built v${bundle.project.previewVersion}` : bundle.project.lastBuildStatus === "failed" ? "Build issue" : "Draft"}</span>
+      </div>
       <div className="flex items-center gap-1.5">
         <button className="nx-button sm ws-hide-mobile" onClick={() => setModal("checkpoints")} title="Checkpoints"><History size={14} /> <span className="hidden xl:inline">History</span></button>
         <button className="nx-button sm" onClick={() => setModal("github")} title="GitHub sync"><GitBranch size={14} /> <span className="ws-hide-mobile">{bundle.project.repositoryFullName ? "Synced" : "GitHub"}</span></button>
@@ -298,46 +478,387 @@ export function WorkspaceClient({ initialBundle, integrations, providerStatus }:
       </div>
     </header>
 
-    <div className="ws-toolbar">
-      <div className="flex items-center gap-2"><span className="text-[11px] font-bold nx-muted">AGENT MODE</span>{(["plan", "build", "chat"] as OperatingMode[]).map((item) => <button key={item} onClick={() => setMode(item)} className="rounded-lg px-2.5 py-1.5 text-[11.5px] font-bold uppercase tracking-wide transition" style={{ background: mode === item ? "var(--brand)" : "var(--surface)", color: mode === item ? "#fff" : "var(--muted)", border: `1px solid ${mode === item ? "var(--brand)" : "var(--border)"}` }}>{item}</button>)}<span className="ml-2 hidden text-[11px] nx-muted lg:inline">{mode === "plan" ? "Analyze before modifying" : mode === "build" ? "Create, edit & compile" : "Read-only Q&A"}</span></div>
-      <div className="flex items-center gap-2"><span className="text-[11px] nx-muted">Model:</span><select className="rounded-lg border px-2 py-1 text-[11.5px] font-semibold" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--ink)" }} value={preference} onChange={(e) => setPreference(e.target.value)}><option value="auto">Auto route</option><option value="local">Local Architect (free)</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="deepseek">DeepSeek</option></select><span className={`nx-pill hidden md:inline-flex ${providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? "success" : "warning"}`}>{providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? `${providerStatus.configuredProviders} external key(s)` : "Local·no paid calls"}</span></div>
+    <div className="ws-mobile-tabs">
+      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"], ["nav", Layers, "Menu"]] as const).map(([id, Icon, label]) => (
+        <button key={id} onClick={() => selectMobileTab(id)} className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[11.5px] font-bold" style={{ color: mobileTab === id ? "var(--brand)" : "var(--muted)", borderBottom: mobileTab === id ? "2px solid var(--brand)" : "2px solid transparent" }} aria-label={label}>
+          <Icon size={14} /><span className="ws-hide-mobile">{label}</span>
+        </button>
+      ))}
     </div>
 
-    <div className="ws-mobile-tabs">{([["preview", Eye, "Preview"], ["code", Code2, "Code"], ["chat", Bot, "AI Agent"], ["files", FolderTree, "Files & Rules"]] as const).map(([id, Icon, label]) => <button key={id} onClick={() => selectMobileTab(id)} className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[11.5px] font-bold" style={{ color: mobileTab === id ? "var(--brand)" : "var(--muted)", borderBottom: mobileTab === id ? "2px solid var(--brand)" : "2px solid transparent" }}><Icon size={14} />{label}</button>)}</div>
-
     <div className="ws-main" data-mobile-view={mobileTab}>
-      <aside className="ws-left">
-        <div className="ws-panel-tabs"><button className={`ws-panel-tab ${leftTab === "files" ? "active" : ""}`} onClick={() => setLeftTab("files")}><FolderTree size={13} /> Files</button><button className={`ws-panel-tab ${leftTab === "instructions" ? "active" : ""}`} onClick={() => setLeftTab("instructions")}><ListChecks size={13} /> Rules</button><button className={`ws-panel-tab ${leftTab === "history" ? "active" : ""}`} onClick={() => setLeftTab("history")}><History size={13} /> Plan</button></div>
-        {leftTab === "files" && <div className="flex min-h-0 flex-1 flex-col"><div className="flex items-center justify-between border-b px-3 py-2" style={{ borderColor: "var(--border)" }}><span className="text-[11px] font-bold nx-muted">{bundle.files.length} FILES</span><button className="nx-button sm ghost" style={{ padding: 4 }} onClick={() => setShowNewFile((v) => !v)} title="New file"><FilePlus2 size={14} /></button></div>
-          {showNewFile && <form onSubmit={createFile} className="space-y-1.5 border-b p-2" style={{ borderColor: "var(--border)" }}><input className="nx-input" style={{ padding: 6, fontSize: 11 }} placeholder="src/components/Header.tsx" value={newFilePath} onChange={(e) => setNewFilePath(e.target.value)} autoFocus /><button className="nx-button primary sm" type="submit" style={{ padding: 5 }}>Create file</button></form>}
-          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">{bundle.files.map((file) => <button key={file.path} className={`ws-file-row ${selectedPath === file.path ? "active" : ""}`} onClick={() => selectFile(file)} title={file.path}><FileCode2 size={13} className="shrink-0" /><span className="truncate">{file.path}</span></button>)}{bundle.files.length === 0 && <div className="p-3 text-[11.5px] nx-muted">No source files yet. Approve the plan or switch to Build mode.</div>}</div>
-          <div className="border-t p-2" style={{ borderColor: "var(--border)" }}><button className="nx-button sm w-full" onClick={() => setModal("checkpoints")}><History size={12} /> {bundle.checkpoints.length} checkpoints</button></div>
-        </div>}
-        {leftTab === "instructions" && <div className="flex min-h-0 flex-1 flex-col"><div className="border-b p-2.5 text-[11px] nx-muted" style={{ borderColor: "var(--border)" }}>{activeInstructions} active instructions enforced in every AI session.</div><form onSubmit={addInstruction} className="space-y-2 border-b p-2.5" style={{ borderColor: "var(--border)" }}><select className="nx-input" style={{ padding: 6, fontSize: 11 }} value={instructionCategory} onChange={(e) => setInstructionCategory(e.target.value)}><option value="requirement">Requirement</option><option value="design">Design</option><option value="stack">Technology stack</option><option value="preference">Preference</option></select><textarea className="nx-input" style={{ padding: 7, fontSize: 11, minHeight: 58 }} placeholder="Never remove the analytics chart..." value={instructionText} onChange={(e) => setInstructionText(e.target.value)} /><button className="nx-button primary sm" type="submit" disabled={instructionText.trim().length < 4}><Plus size={12} /> Add instruction</button></form><div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">{bundle.instructions.map((item) => <div key={item.id} className="rounded-lg border p-2 text-[11px]" style={{ borderColor: "var(--border)", background: item.isActive ? "var(--surface-2)" : "transparent", opacity: item.isActive ? 1 : .55 }}><div className="flex items-center justify-between"><span className="font-bold">{item.category}</span><div className="flex gap-1"><button onClick={() => toggleInstruction(item)} className="text-[10px] underline">{item.isActive ? "Mute" : "Enable"}</button><button onClick={() => removeInstruction(item.id)} className="text-red-500"><Trash2 size={11} /></button></div></div><div className="mt-1 leading-relaxed">{item.content}</div></div>)}</div></div>}
-        {leftTab === "history" && <div className="min-h-0 flex-1 overflow-y-auto p-3 text-[11.5px]"><div className="font-bold">Project specification</div><p className="nx-muted mt-1 leading-relaxed">{String(bundle.project.specification?.summary || bundle.project.description)}</p><div className="mt-3 font-bold">Approved plan</div>{planSteps.length > 0 ? <div className="mt-1.5 space-y-2">{planSteps.map((step) => <div key={step.phase} className="rounded-lg border p-2" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><div className="font-bold">{step.phase}. {step.title}</div><div className="nx-muted mt-0.5 text-[10.5px]">{step.details}</div></div>)}</div> : <p className="nx-muted">No plan steps yet.</p>}</div>}
+      {/* ── LEFT: navigation, projects, conversations, rules, account ── */}
+      <aside className="ws-left ws-nav">
+        <div className="ws-nav-head">
+          <Brand compact href="/dashboard" />
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button className="nx-button primary sm justify-center" onClick={newChat}><Plus size={14} /> New Chat</button>
+            <Link href="/projects/new" className="nx-button sm justify-center"><Plus size={14} /> New Project</Link>
+          </div>
+          <div className="relative mt-2.5">
+            <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 nx-muted" />
+            <input className="nx-input" style={{ paddingLeft: 30, fontSize: 12, paddingTop: 8, paddingBottom: 8 }} placeholder="Search projects & chats…" value={navQuery} onChange={(e) => setNavQuery(e.target.value)} aria-label="Search projects and conversations" />
+          </div>
+        </div>
+
+        <div className="ws-nav-scroll">
+          {pinnedProjects.length > 0 && <>
+            <div className="ws-nav-label">Pinned</div>
+            {pinnedProjects.map((p) => (
+              <div key={p.id} className={`ws-nav-row ${p.id === bundle.project.id ? "active" : ""}`}>
+                <Link href={`/projects/${p.id}`} className="flex min-w-0 flex-1 items-center gap-2">
+                  <Pin size={12} className="shrink-0" style={{ color: "var(--brand)" }} />
+                  <span className="truncate">{p.name}</span>
+                </Link>
+                <button onClick={() => togglePin(p.id, false)} title="Unpin" aria-label={`Unpin ${p.name}`} className="ws-nav-mini"><X size={12} /></button>
+              </div>
+            ))}
+          </>}
+
+          <div className="ws-nav-label">Projects</div>
+          {filteredProjects.filter((p) => !p.isPinned).map((p) => (
+            <div key={p.id} className={`ws-nav-row ${p.id === bundle.project.id ? "active" : ""}`}>
+              <Link href={`/projects/${p.id}`} className="flex min-w-0 flex-1 items-center gap-2">
+                <span className={`h-2 w-2 shrink-0 rounded-full ${p.lastBuildStatus === "success" ? "bg-emerald-500" : p.lastBuildStatus === "failed" ? "bg-rose-500" : "bg-amber-400"}`} />
+                <span className="truncate">{p.name}</span>
+              </Link>
+              <button onClick={() => togglePin(p.id, true)} title="Pin project" aria-label={`Pin ${p.name}`} className="ws-nav-mini"><Pin size={12} /></button>
+            </div>
+          ))}
+          {!filteredProjects.length && <div className="px-2 py-1 text-[11.5px] nx-muted">No projects match “{navQuery}”.</div>}
+
+          <div className="ws-nav-label mt-4">Conversations · this project</div>
+          {filteredConversations.map((c) => (
+            <div key={c.id} className={`ws-nav-row ${c.id === activeConversationId ? "active" : ""}`}>
+              <button onClick={() => { setActiveConversationId(c.id); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                <MessageSquare size={13} className="shrink-0" />
+                <span className="min-w-0">
+                  <span className="block truncate text-[12px] font-semibold">{c.title}</span>
+                  <span className="block text-[10px] nx-muted">{new Date(c.updatedAt).toLocaleDateString()} · {new Date(c.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                </span>
+              </button>
+              <button onClick={() => renameConversation(c)} title="Rename" aria-label={`Rename ${c.title}`} className="ws-nav-mini"><FileText size={12} /></button>
+              <button onClick={() => deleteConversation(c)} title="Delete conversation" aria-label={`Delete ${c.title}`} className="ws-nav-mini"><Trash2 size={12} /></button>
+            </div>
+          ))}
+          {!filteredConversations.length && <div className="px-2 py-1 text-[11.5px] nx-muted">No conversations yet — start a New Chat.</div>}
+
+          <div className="ws-nav-label mt-4">Rules & instructions ({activeInstructions} active)</div>
+          <form onSubmit={addInstruction} className="space-y-2 px-1">
+            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, fontSize: 12, padding: 8 }} placeholder="e.g. Always keep the search bar visible; use indigo accents…" value={instructionText} onChange={(e) => setInstructionText(e.target.value)} aria-label="New project instruction" />
+            <div className="flex items-center gap-2">
+              <select className="nx-input" style={{ fontSize: 11.5, padding: "6px 8px", width: 130 }} value={instructionCategory} onChange={(e) => setInstructionCategory(e.target.value)} aria-label="Instruction category">
+                <option value="requirement">Requirement</option><option value="design">Design</option><option value="architecture">Architecture</option><option value="guardrail">Guardrail</option>
+              </select>
+              <button className="nx-button sm primary flex-1 justify-center" disabled={instructionText.trim().length < 4}>Save rule</button>
+            </div>
+          </form>
+          <div className="mt-2 space-y-1.5 px-1">
+            {bundle.instructions.map((item) => (
+              <div key={item.id} className={`rounded-lg border p-2 text-[11.5px] leading-snug ${item.isActive ? "" : "opacity-55"}`} style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                <div>{item.content}</div>
+                <div className="mt-1.5 flex items-center gap-2 text-[10px] font-bold">
+                  <button onClick={() => toggleInstruction(item)} className="underline" style={{ color: "var(--brand)" }}>{item.isActive ? "Active — disable" : "Disabled — enable"}</button>
+                  <span className="nx-muted">{item.category}</span>
+                  <button onClick={() => removeInstruction(item.id)} className="ml-auto text-red-500 underline">Remove</button>
+                </div>
+              </div>
+            ))}
+            {!bundle.instructions.length && <p className="px-1 text-[11.5px] nx-muted">No rules yet. Rules persist across sessions and model switches.</p>}
+          </div>
+
+          <div className="ws-nav-label mt-4">Activity</div>
+          <button className="ws-nav-row" onClick={() => setModal("checkpoints")}><History size={13} /> <span className="flex-1 text-left">Checkpoints & recovery</span></button>
+          {bundle.builds.slice(0, 3).map((b) => (
+            <button key={b.id} className="ws-nav-row" onClick={() => openRight("terminal")}>
+              <span className={`h-2 w-2 rounded-full ${b.status === "success" ? "bg-emerald-500" : "bg-rose-500"}`} />
+              <span className="flex-1 text-left">Build {b.status} · v{b.previewVersion}</span>
+              <span className="text-[10px] nx-muted">{new Date(b.createdAt).toLocaleDateString()}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="ws-nav-foot">
+          <div className="flex items-center gap-3 px-1 text-[11px] font-semibold">
+            <span className="inline-flex items-center gap-1.5"><GitBranch size={13} style={{ color: integrations.github ? "var(--mint)" : "var(--muted)" }} /> GitHub {integrations.github ? "connected" : "—"}</span>
+            <span className="inline-flex items-center gap-1.5"><Rocket size={13} style={{ color: integrations.vercel ? "var(--mint)" : "var(--muted)" }} /> Vercel {integrations.vercel ? "connected" : "—"}</span>
+          </div>
+          <div className="mt-2 flex items-center gap-2">
+            <Link href="/settings" className="nx-button sm ghost flex-1 justify-center"><Settings size={13} /> Settings</Link>
+            <button onClick={logout} className="nx-button sm ghost flex-1 justify-center"><LogOut size={13} /> Sign out</button>
+          </div>
+          <div className="mt-2 truncate px-1 text-[11px] nx-muted" title={currentUser.email}>{currentUser.name} · {currentUser.email}</div>
+        </div>
       </aside>
 
-      <section className="ws-center">
-        <div className="flex h-[44px] flex-none items-center justify-between border-b px-3" style={{ borderColor: "var(--border)", background: "var(--surface)" }}><div className="flex items-center gap-1"><button className={`ws-panel-tab ${centerView === "preview" ? "active" : ""}`} onClick={() => { setCenterView("preview"); setMobileTab("preview"); }}><Eye size={13} /> Live Preview</button><button className={`ws-panel-tab ${centerView === "code" ? "active" : ""}`} onClick={() => { setCenterView("code"); setMobileTab("code"); }}><Code2 size={13} /> Code Editor</button></div><div className="flex items-center gap-2 text-[11px] nx-muted">{centerView === "preview" ? <><span className="nx-pill success" style={{ fontSize: 10 }}>LIVE BUILD v{bundle.project.previewVersion}</span><button className="nx-button sm ghost" style={{ padding: 5 }} onClick={() => setViewport("desktop")} title="Desktop preview"><Monitor size={14} /></button><button className="nx-button sm ghost" style={{ padding: 5 }} onClick={() => setViewport("mobile")} title="Mobile preview"><Smartphone size={14} /></button><button className="nx-button sm ghost" style={{ padding: 5 }} onClick={() => { setPreviewNonce((n) => n + 1); loadPreview(); }} title="Refresh preview"><RefreshCw size={13} /></button></> : <><span className="hidden sm:inline">{selectedPath || "No file selected"}</span>{selectedPath && <><button className="nx-button sm" onClick={() => saveCurrentFile(false)} disabled={!dirty}><Save size={12} /> Save</button><button className="nx-button sm" onClick={() => saveCurrentFile(true)} disabled={building}><Zap size={12} /> Save & Build</button><button className="nx-button sm danger" onClick={deleteCurrentFile} title="Delete file"><Trash2 size={12} /></button></>}</>}</div></div>
+      {/* ── CENTER: AI conversation ── */}
+      <section className="ws-center ws-chat-panel">
+        <div className="ws-chat-head">
+          <div className="min-w-0">
+            <div className="truncate text-[13px] font-bold">{activeConversation?.title || bundle.project.name}</div>
+            <div className="text-[10.5px] nx-muted">{mode === "plan" ? "Plan — read-only roadmap, no file edits" : mode === "build" ? "Build — creates, edits & verifies files" : "Chat — read-only inspection & Q&A"}</div>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1" role="tablist" aria-label="Agent mode">
+              {(["plan", "build", "chat"] as OperatingMode[]).map((item) => (
+                <button key={item} onClick={() => setMode(item)} aria-pressed={mode === item} className="rounded-lg px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wide transition" style={{ background: mode === item ? "var(--brand)" : "var(--surface)", color: mode === item ? "#fff" : "var(--muted)", border: `1px solid ${mode === item ? "var(--brand)" : "var(--border)"}` }}>{item}</button>
+              ))}
+            </div>
+            <button className="nx-button sm" onClick={() => setShowPlan((v) => !v)}><Layers size={13} /> Plan & Spec</button>
+          </div>
+        </div>
 
-        {centerView === "preview" ? <div className="ws-preview-wrap">
-          {bundle.project.lastBuildStatus === "failed" && <div className="rounded-xl border px-3 py-2 text-[11.5px] font-semibold" style={{ background: "rgba(220,38,38,.1)", color: "var(--red)", borderColor: "rgba(220,38,38,.2)" }}>Last build failed. Inspect diagnostics in Terminal below or ask the Build agent to fix the error.</div>}
-          {bundle.files.length === 0 ? <div className="nx-card flex flex-1 flex-col items-center justify-center p-8 text-center"><Sparkles size={28} style={{ color: "var(--brand)" }} /><h3 className="mt-3 text-lg font-bold">Ready to build your project</h3><p className="nx-muted mt-1 max-w-md text-[13px]">Review the architecture plan in the AI panel, then approve and build to generate real source files and a live preview.</p><button className="nx-button primary mt-4" onClick={approvePlanAndBuild}><Sparkles size={14} /> Approve plan & build</button></div> : <div className={`ws-browser mx-auto w-full transition-all ${viewport === "mobile" ? "max-w-[390px]" : "max-w-full"}`}><div className="ws-browser-bar"><div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-rose-400" /><span className="h-2 w-2 rounded-full bg-amber-400" /><span className="h-2 w-2 rounded-full bg-emerald-400" /><span className="ml-2 rounded-md px-2 py-0.5 font-mono text-[10.5px] nx-muted" style={{ background: "var(--surface-2)" }}>preview://{bundle.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}</span></div><div className="flex items-center gap-1.5 text-[10.5px] nx-muted">{previewLoading && <Loader2 size={12} className="animate-spin" />}<span>Sandboxed iframe</span></div></div><div className="relative min-h-0 flex-1">{previewHtml ? <iframe title="Generated application preview" sandbox="allow-scripts allow-forms allow-modals" srcDoc={previewHtml} className="ws-iframe" /> : <div className="flex h-full items-center justify-center text-[13px] nx-muted">{previewLoading ? "Compiling live preview..." : "Run a build to display the live application."}</div>}{previewLoading && previewHtml && <div className="pointer-events-none absolute right-3 top-3 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold shadow" style={{ background: "var(--surface)", color: "var(--brand)" }}>Refreshing...</div>}</div></div>}
-        </div> : <div className="ws-code-area">{selectedPath ? <><div className="ws-code-top"><div className="flex items-center gap-2"><FileCode2 size={14} style={{ color: "#a5b4fc" }} /><span>{selectedPath}</span>{dirty && <span className="text-amber-400">• unsaved</span>}</div><span className="text-[11px] text-slate-400">{draftContent.split("\n").length} lines · {(Buffer.byteLength(draftContent) / 1024).toFixed(1)} KB</span></div><div className="ws-code-editor"><div className="ws-code-gutter">{lineNumbers}</div><textarea spellCheck={false} className="ws-code-textarea" value={draftContent} onChange={(e) => { setDraftContent(e.target.value); setDirty(true); }} onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); saveCurrentFile(false); } if (e.key === "Tab") { e.preventDefault(); const target = e.currentTarget; const start = target.selectionStart; const end = target.selectionEnd; const next = draftContent.slice(0, start) + "  " + draftContent.slice(end); setDraftContent(next); setDirty(true); requestAnimationFrame(() => { target.selectionStart = target.selectionEnd = start + 2; }); } }} /></div></> : <div className="flex flex-1 items-center justify-center text-[13px] text-slate-400">Select a file in Explorer or create a new one.</div>}</div>}
+        {showPlan && (
+          <div className="ws-plan-overlay">
+            <div className="flex items-center justify-between">
+              <span className="nx-pill brand">PERSISTENT SPECIFICATION & PLAN</span>
+              <button className="nx-button sm ghost" onClick={() => setShowPlan(false)} aria-label="Close plan"><X size={14} /></button>
+            </div>
+            <p className="mt-2 text-[12.5px] leading-relaxed">{String(bundle.project.specification?.summary || bundle.project.description)}</p>
+            <div className="mt-3 text-[12px] font-bold">Core capabilities</div>
+            <ul className="mt-1 space-y-1 text-[12px] nx-muted">{specFeatures.map((f, i) => <li key={i}>• {f}</li>)}</ul>
+            <div className="mt-3 text-[12px] font-bold">Development roadmap</div>
+            <div className="mt-1.5 space-y-2">{planSteps.map((step) => <div key={step.phase} className="rounded-xl border p-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><div className="text-[12px] font-bold">{step.phase}. {step.title}</div><div className="nx-muted mt-0.5 text-[11px]">{step.details}</div></div>)}</div>
+            {!bundle.files.length && <button className="nx-button primary mt-3 w-full justify-center" onClick={approvePlanAndBuild}><CheckCircle2 size={14} /> Approve plan & start build</button>}
+          </div>
+        )}
 
-        <div className={`ws-terminal ${terminalOpen ? "" : "collapsed"}`}><div className="flex h-9 flex-none items-center justify-between border-b border-white/10 px-3 text-[11px] font-bold text-slate-300"><button className="flex items-center gap-2" onClick={() => setTerminalOpen((v) => !v)}><Terminal size={13} /> Terminal & Diagnostics {latestBuild && <span className={latestBuild.status === "success" ? "text-emerald-400" : "text-rose-400"}>({latestBuild.status})</span>}</button><div className="flex items-center gap-2">{terminalOpen && <button className="text-[10.5px] text-slate-400 hover:text-white" onClick={() => setTerminalExpanded((v) => !v)}>{terminalExpanded ? "Compact" : "Expand"}</button>}<button className="text-slate-400 hover:text-white" onClick={() => setTerminalOpen((v) => !v)}>{terminalOpen ? "−" : "+"}</button></div></div>{terminalOpen && <div className={`min-h-0 flex-1 overflow-auto p-3 font-mono text-[11px] leading-relaxed ${terminalExpanded ? "max-h-[420px]" : ""}`}>{latestBuild ? <><pre className="m-0 whitespace-pre-wrap text-slate-300">{latestBuild.output}</pre>{latestBuild.diagnostics.filter((d) => d.severity === "error").map((d, i) => <div key={i} className="mt-1 text-rose-400">{d.file ? `${d.file}${d.line ? `:${d.line}` : ""}: ` : ""}{d.message}</div>)}</> : <div className="text-slate-400">No build output yet. Click Build in the top toolbar to validate and compile source files.</div>}</div>}</div>
+        <div className="flex items-center justify-between border-b px-3 py-1.5 text-[11px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+          <span className="font-semibold">{activeInstructions} active rule{activeInstructions === 1 ? "" : "s"} applied to every session</span>
+          <button className="font-bold underline" style={{ color: "var(--brand)" }} onClick={() => { if (window.innerWidth <= 880) setMobileTab("nav"); }}>{window.innerWidth <= 880 ? "Manage rules" : "Rules live in the left panel"}</button>
+        </div>
+
+        <div ref={chatScrollRef} className="ws-chat-scroll">
+          {!visibleMessages.length && !agentBusy && (
+            <div className="mx-auto mt-10 max-w-md text-center">
+              <Sparkles size={26} className="mx-auto" style={{ color: "var(--brand)" }} />
+              <h3 className="mt-3 text-[15px] font-bold">Describe what to build or change</h3>
+              <p className="nx-muted mt-1 text-[12.5px] leading-relaxed">Try: “Build me a complete ecommerce website with authentication, product management, payments and an admin dashboard.” NEXLY plans, writes real files, builds, and shows the live result on the right.</p>
+              <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+                {quickPrompts.map((qp) => <button key={qp} onClick={() => sendAgent(qp)} className="rounded-full border px-2.5 py-1 text-[11px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>{qp}</button>)}
+              </div>
+            </div>
+          )}
+          {visibleMessages.map((message) => (
+            <div key={message.id} className={`ws-chat-bubble ${message.role === "user" ? "user" : ""}`}>
+              <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] font-bold nx-muted">
+                <span>{message.role === "user" ? "YOU" : message.providerUsed ? message.providerUsed.toUpperCase() : "NEXLY"}</span>
+                {message.mode && <span className="uppercase">{message.mode}</span>}
+              </div>
+              <div className="break-words">{renderMarkdownLines(message.content)}</div>
+            </div>
+          ))}
+          {streamingText && (
+            <div className="ws-chat-bubble">
+              <div className="mb-1 text-[10.5px] font-bold nx-muted">NEXLY · STREAMING</div>
+              <div className="whitespace-pre-wrap break-words">{streamingText}<span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse align-text-bottom" style={{ background: "var(--brand)" }} /></div>
+            </div>
+          )}
+          {agentEvents.filter((e) => e.type !== "final" && e.type !== "delta").map((event, index) => (
+            <div key={index} className="rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: event.type === "error" || event.type === "fallback" ? "var(--red)" : "var(--muted)" }}>{event.type.toUpperCase()}: {event.message.slice(0, 300)}</div>
+          ))}
+          {agentBusy && !streamingText && <div className="flex items-center gap-2 px-1 text-[12px] nx-muted"><Loader2 size={14} className="animate-spin" style={{ color: "var(--brand)" }} /> Working through tools & verification…</div>}
+          {!agentBusy && lastFailed && (
+            <div className="flex items-center gap-2 rounded-xl border px-3 py-2 text-[12px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+              <span className="flex-1">Last session stopped before finishing.</span>
+              <button className="nx-button sm primary" onClick={() => sendAgent(undefined, lastFailed)}><RotateCcw size={13} /> Retry last request</button>
+            </div>
+          )}
+        </div>
+
+        <div className="ws-chat-composer">
+          <div className="flex gap-1 overflow-x-auto pb-1">
+            {quickPrompts.map((qp) => <button key={qp} disabled={agentBusy} onClick={() => sendAgent(qp)} className="shrink-0 rounded-full border px-2 py-1 text-[10.5px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>{qp}</button>)}
+          </div>
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {attachments.map((a, i) => (
+                <span key={i} className="nx-pill"><Paperclip size={11} />{a.name}<button onClick={() => setAttachments((c) => c.filter((_, j) => j !== i))} aria-label={`Remove ${a.name}`}>×</button></span>
+              ))}
+            </div>
+          )}
+          <div className="flex items-end gap-2">
+            <input ref={fileInputRef} type="file" multiple accept=".txt,.md,.json,.csv,.html,.js,.ts,.tsx,.css,image/*" className="hidden" onChange={(e) => { handleComposerFiles(e.target.files); e.target.value = ""; }} aria-label="Attach files" />
+            <button className="nx-button sm" style={{ padding: "9px 10px" }} disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Attach text, code or image files" aria-label="Attach files"><Paperclip size={15} /></button>
+            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Ask for a technical architecture plan…" : mode === "build" ? "Describe changes, features, or request a fix…" : "Ask about files, bugs, or architecture (read-only)…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} aria-label="Message NEXLY" />
+            {agentBusy
+              ? <button className="nx-button danger" style={{ padding: "10px 12px" }} onClick={stopAgent} title="Stop generation" aria-label="Stop generation"><Square size={15} /></button>
+              : <button className="nx-button primary" style={{ padding: "10px 13px" }} disabled={!prompt.trim()} onClick={() => sendAgent()} title="Send prompt" aria-label="Send prompt"><Send size={15} /></button>}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[10.5px] nx-muted">
+            <label className="flex items-center gap-1.5">Model
+              <select className="rounded-lg border px-2 py-1 text-[11.5px] font-semibold" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--ink)" }} value={preference} onChange={(e) => setPreference(e.target.value)} aria-label="Model preference">
+                <option value="auto">Auto route</option><option value="local">Local Architect (free)</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="deepseek">DeepSeek</option>
+              </select>
+            </label>
+            <span className={`nx-pill ${providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? "success" : "warning"}`}>{providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? `${providerStatus.configuredProviders} external key(s)` : "Local · no paid calls"}</span>
+            <span className="ml-auto hidden sm:inline">Shift+Enter new line · {bundle.project.stack.toUpperCase()}</span>
+          </div>
+        </div>
       </section>
 
-      <aside className="ws-right">
-        <div className="ws-panel-tabs"><button className={`ws-panel-tab ${chatTab === "chat" ? "active" : ""}`} onClick={() => setChatTab("chat")}><MessageSquare size={13} /> AI Agent</button><button className={`ws-panel-tab ${chatTab === "plan" ? "active" : ""}`} onClick={() => setChatTab("plan")}><Layers size={13} /> Plan & Spec</button></div>
-        {chatTab === "chat" ? <>
-          <div className="flex items-center justify-between border-b px-3 py-2 text-[11px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><span className="font-semibold">{activeInstructions} active rule{activeInstructions === 1 ? "" : "s"} applied</span><button className="font-bold underline" style={{ color: "var(--brand)" }} onClick={() => { setLeftTab("instructions"); setMobileTab("files"); }}>Manage rules</button></div>
-          <div ref={chatScrollRef} className="ws-chat-scroll">{bundle.messages.map((message) => <div key={message.id} className={`ws-chat-bubble ${message.role === "user" ? "user" : ""}`}><div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] font-bold nx-muted"><span>{message.role === "user" ? "YOU" : message.providerUsed ? message.providerUsed.toUpperCase() : "NEXLY"}</span>{message.mode && <span className="uppercase">{message.mode}</span>}</div><div className="break-words">{renderMarkdownLines(message.content)}</div></div>)}
-            {agentEvents.filter((e) => e.type !== "final").map((event, index) => <div key={index} className="rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: event.type === "error" || event.type === "fallback" ? "var(--red)" : "var(--muted)" }}>{event.type.toUpperCase()}: {event.message.slice(0, 260)}</div>)}
-            {agentBusy && <div className="flex items-center gap-2 px-1 text-[12px] nx-muted"><Loader2 size={14} className="animate-spin" style={{ color: "var(--brand)" }} /> Working through tools & verification...</div>}
+      {/* ── RIGHT: Preview / Code / Files / Terminal ── */}
+      <aside className="ws-right ws-side">
+        <div className="ws-panel-tabs" role="tablist" aria-label="Project output">
+          <button className={`ws-panel-tab ${rightTab === "preview" ? "active" : ""}`} onClick={() => openRight("preview")}><Eye size={13} /> Preview</button>
+          <button className={`ws-panel-tab ${rightTab === "code" ? "active" : ""}`} onClick={() => openRight("code")}><Code2 size={13} /> Code</button>
+          <button className={`ws-panel-tab ${rightTab === "files" ? "active" : ""}`} onClick={() => openRight("files")}><FolderTree size={13} /> Files{lastChangedPaths.length ? ` (${lastChangedPaths.length} changed)` : ""}</button>
+          <button className={`ws-panel-tab ${rightTab === "terminal" ? "active" : ""}`} onClick={() => openRight("terminal")}><Terminal size={13} /> Terminal{latestBuild ? <span className={latestBuild.status === "success" ? "text-emerald-500" : "text-rose-500"}> ●</span> : null}</button>
+        </div>
+
+        {rightTab === "preview" && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex items-center justify-between gap-2 border-b px-3 py-2" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+              <div className="flex items-center gap-1" aria-label="Preview viewport">
+                <button className={`nx-button sm ${viewport === "desktop" ? "primary" : ""}`} onClick={() => setViewport("desktop")} title="Desktop preview"><Monitor size={13} /></button>
+                <button className={`nx-button sm ${viewport === "mobile" ? "primary" : ""}`} onClick={() => setViewport("mobile")} title="Mobile preview"><Smartphone size={13} /></button>
+                <button className="nx-button sm" onClick={() => { setPreviewNonce((n) => n + 1); loadPreview(); }} title="Refresh preview" disabled={previewLoading}>{previewLoading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}</button>
+                <a href={`/api/preview/${bundle.project.id}`} target="_blank" rel="noreferrer" className="nx-button sm" title="Open preview in a new tab"><ExternalLink size={13} /></a>
+              </div>
+              <span className={`nx-pill ${latestBuild?.status === "success" ? "success" : latestBuild?.status === "failed" ? "error" : "warning"}`}>{latestBuild ? `${latestBuild.status} · v${latestBuild.previewVersion}` : "not built"}</span>
+            </div>
+            <div className="ws-preview-wrap">
+              {!bundle.files.length ? (
+                <div className="flex flex-1 items-center justify-center text-center">
+                  <div>
+                    <Zap size={26} className="mx-auto" style={{ color: "var(--brand)" }} />
+                    <h3 className="mt-3 text-lg font-bold">Ready to build your project</h3>
+                    <p className="nx-muted mt-1 max-w-md text-[13px]">Review the plan in Plan & Spec, then approve and build to generate real source files and a live preview here.</p>
+                    <button className="nx-button primary mt-4" onClick={approvePlanAndBuild}><Sparkles size={14} /> Approve plan & build</button>
+                  </div>
+                </div>
+              ) : (
+                <div className={`ws-browser mx-auto w-full transition-all ${viewport === "mobile" ? "max-w-[390px]" : "max-w-full"}`}>
+                  <div className="ws-browser-bar">
+                    <div className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-rose-400" /><span className="h-2 w-2 rounded-full bg-amber-400" /><span className="h-2 w-2 rounded-full bg-emerald-400" />
+                      <span className="ml-2 rounded-md px-2 py-0.5 font-mono text-[10.5px] nx-muted" style={{ background: "var(--surface-2)" }}>preview://{bundle.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10.5px] nx-muted">{previewLoading && <Loader2 size={12} className="animate-spin" />}<span>Sandboxed iframe</span></div>
+                  </div>
+                  <div className="relative min-h-0 flex-1">
+                    {previewHtml ? <iframe title="Generated application preview" sandbox="allow-scripts allow-forms allow-modals" srcDoc={previewHtml} className="ws-iframe" /> : <div className="flex h-full items-center justify-center text-[13px] nx-muted">{previewLoading ? "Compiling live preview…" : "Run a build to display the live application."}</div>}
+                    {previewLoading && previewHtml && <div className="pointer-events-none absolute right-3 top-3 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold shadow" style={{ background: "var(--surface)", color: "var(--brand)" }}>Refreshing…</div>}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
-          <div className="ws-chat-composer"><div className="flex gap-1 overflow-x-auto pb-1">{quickPrompts.map((qp) => <button key={qp} disabled={agentBusy} onClick={() => sendAgent(qp)} className="shrink-0 rounded-full border px-2 py-1 text-[10.5px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>{qp}</button>)}</div><div className="flex gap-2"><textarea className="nx-input nx-textarea" style={{ minHeight: 64, maxHeight: 120, padding: 9, fontSize: 12 }} placeholder={mode === "plan" ? "Ask for a technical architecture plan..." : mode === "build" ? "Describe changes, features, or request a fix..." : "Ask about files, bugs, or architecture (read-only)..."} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} /><button className="nx-button primary" style={{ padding: "0 12px" }} disabled={agentBusy || !prompt.trim()} onClick={() => sendAgent()} title="Send prompt"><Send size={15} /></button></div><div className="flex items-center justify-between text-[10px] nx-muted"><span>Shift+Enter for new line · {mode === "chat" ? "Read-only inspection" : mode === "plan" ? "No file edits" : "Builds & verifies changes"}</span><span>{bundle.project.stack.toUpperCase()}</span></div></div>
-        </> : <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-[12px]"><div><div className="nx-pill brand">PERSISTENT SPECIFICATION</div><p className="mt-2 leading-relaxed">{String(bundle.project.specification?.summary || bundle.project.description)}</p></div><div><div className="font-bold">Core capabilities</div><ul className="mt-1.5 space-y-1 nx-muted">{specFeatures.map((feature, idx) => <li key={idx}>• {feature}</li>)}</ul></div><div><div className="font-bold">Development roadmap</div><div className="mt-2 space-y-2">{planSteps.map((step) => <div key={step.phase} className="rounded-xl border p-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><div className="font-bold">{step.phase}. {step.title}</div><div className="nx-muted mt-1 text-[11px]">{step.details}</div></div>)}</div></div>{!bundle.files.length && <button className="nx-button primary w-full" onClick={approvePlanAndBuild}><CheckCircle2 size={14} /> Approve plan & start build</button>}<div><div className="font-bold">Active project rules</div>{bundle.instructions.filter((i) => i.isActive).map((item) => <div key={item.id} className="mt-1.5 rounded-lg border p-2 text-[11px]" style={{ borderColor: "var(--border)" }}>{item.content}</div>)}{activeInstructions === 0 && <p className="nx-muted">No explicit rules saved yet. Add rules in the Rules tab.</p>}</div></div>}
+        )}
+
+        {rightTab === "code" && (
+          <div className="ws-code-area">
+            {selectedPath ? <>
+              <div className="ws-code-top">
+                <div className="flex items-center gap-2">
+                  <FileCode2 size={14} style={{ color: "#a5b4fc" }} /><span>{selectedPath}</span>{dirty && <span className="text-amber-400">• unsaved</span>}
+                  <span className="flex gap-1">
+                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-slate-300 hover:bg-white/10" onClick={() => saveCurrentFile(false)} title="Save (Ctrl+S)"><Save size={12} /></button>
+                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-slate-300 hover:bg-white/10" onClick={() => saveCurrentFile(true)} title="Save & build"><Play size={12} /></button>
+                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-rose-300 hover:bg-white/10" onClick={deleteCurrentFile} title="Delete file (checkpoints first)"><Trash2 size={12} /></button>
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-400">{draftContent.split("\n").length} lines · {(Buffer.byteLength(draftContent) / 1024).toFixed(1)} KB</span>
+              </div>
+              <div className="ws-code-editor">
+                <div className="ws-code-gutter">{lineNumbers}</div>
+                <textarea spellCheck={false} className="ws-code-textarea" value={draftContent} onChange={(e) => { setDraftContent(e.target.value); setDirty(true); }} onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); saveCurrentFile(false); } if (e.key === "Tab") { e.preventDefault(); const target = e.currentTarget; const start = target.selectionStart; const end = target.selectionEnd; const next = draftContent.slice(0, start) + "  " + draftContent.slice(end); setDraftContent(next); setDirty(true); requestAnimationFrame(() => { target.selectionStart = target.selectionEnd = start + 2; }); } }} aria-label={`Editing ${selectedPath}`} />
+              </div>
+            </> : <div className="flex flex-1 items-center justify-center text-[13px] text-slate-400">Select a file in the Files tab or create a new one.</div>}
+          </div>
+        )}
+
+        {rightTab === "files" && (
+          <div className="ws-files-scroll">
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 nx-muted" />
+                <input className="nx-input" style={{ paddingLeft: 30, fontSize: 12, paddingTop: 7, paddingBottom: 7 }} placeholder="Filter files…" value={fileQuery} onChange={(e) => setFileQuery(e.target.value)} aria-label="Filter files" />
+              </div>
+              <button className="nx-button sm" onClick={() => setShowNewFile((v) => !v)}><FilePlus2 size={13} /> New file</button>
+            </div>
+            {showNewFile && (
+              <form onSubmit={createFile} className="mt-2 flex gap-2">
+                <input className="nx-input" style={{ fontSize: 12, padding: "7px 10px" }} placeholder="src/components/Feature.tsx" value={newFilePath} onChange={(e) => setNewFilePath(e.target.value)} aria-label="New file path" />
+                <button className="nx-button sm primary" disabled={!newFilePath.trim()}>Create</button>
+              </form>
+            )}
+            <div className="mt-3">
+              {[...fileGroups.entries()].map(([group, files]) => (
+                <div key={group} className="mb-2">
+                  <div className="px-1 pb-1 text-[10px] font-extrabold uppercase tracking-wider nx-muted">{group}/</div>
+                  {files.map((file) => (
+                    <button key={file.id} onClick={() => selectFile(file)} className={`ws-file-row ${file.path === selectedPath ? "active" : ""}`}>
+                      {["tsx", "ts", "jsx", "js"].includes(fileExtension(file.path)) ? <FileCode2 size={13} className="shrink-0" /> : <FileText size={13} className="shrink-0" />}
+                      <span className="min-w-0 flex-1 truncate text-left">{file.path.split("/").pop()}</span>
+                      {lastChangedPaths.includes(file.path) && <span className="rounded-full px-1.5 py-px text-[9px] font-extrabold" style={{ background: "var(--brand-soft)", color: "var(--brand)" }}>CHANGED</span>}
+                      {file.path === selectedPath && dirty && <span className="text-amber-500">•</span>}
+                      <span className="text-[10px] nx-muted">{(Buffer.byteLength(file.content) / 1024).toFixed(1)} KB</span>
+                    </button>
+                  ))}
+                </div>
+              ))}
+              {!bundle.files.length && <div className="py-8 text-center text-[12.5px] nx-muted">No files yet. Switch to Build mode and describe what to create, or approve the plan.</div>}
+              {bundle.files.length > 0 && fileGroups.size === 0 && <div className="py-4 text-center text-[12.5px] nx-muted">No files match “{fileQuery}”.</div>}
+            </div>
+
+            <div className="mt-5 border-t pt-4" style={{ borderColor: "var(--border)" }}>
+              <div className="text-[12px] font-bold">Create assets</div>
+              <p className="nx-muted mt-0.5 text-[11px]">Images use your configured OpenAI/Gemini provider (paid-usage gated — never silent). PDFs are generated locally by NEXLY&apos;s document exporter.</p>
+              <div className="mt-2 flex gap-2">
+                <input className="nx-input" style={{ fontSize: 12 }} placeholder="Describe an image… e.g. minimal product hero photo, warm light" value={imagePrompt} onChange={(e) => setImagePrompt(e.target.value)} aria-label="Image prompt" />
+                <button className="nx-button sm primary shrink-0" disabled={assetBusy !== null || !imagePrompt.trim()} onClick={generateImage}>{assetBusy === "image" ? <Loader2 size={13} className="animate-spin" /> : <ImageIcon size={13} />} Generate</button>
+              </div>
+              <button className="nx-button sm mt-2 w-full justify-center" disabled={assetBusy !== null} onClick={generatePdf}>{assetBusy === "pdf" ? <Loader2 size={13} className="animate-spin" /> : <FileText size={13} />} Export project PDF report</button>
+
+              <div className="mt-3 text-[12px] font-bold">Saved assets ({assets.length})</div>
+              <div className="mt-1.5 space-y-1.5">
+                {assets.map((asset) => (
+                  <div key={asset.id} className="flex items-center gap-2.5 rounded-xl border p-2" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                    {asset.kind === "image"
+                      ? // eslint-disable-next-line @next/next/no-img-element -- authenticated API stream; next/image cannot forward the session cookie
+                        <img src={`/api/projects/${bundle.project.id}/assets/${asset.id}?inline=1`} alt={asset.name} className="h-10 w-10 shrink-0 rounded-lg object-cover" />
+                      : <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg" style={{ background: "var(--brand-soft)", color: "var(--brand)" }}><FileText size={17} /></span>}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[11.5px] font-semibold">{asset.name}</div>
+                      <div className="truncate text-[10px] nx-muted">{(asset.sizeBytes / 1024).toFixed(1)} KB · {new Date(asset.createdAt).toLocaleDateString()}{asset.prompt ? ` · “${asset.prompt.slice(0, 40)}”` : ""}</div>
+                    </div>
+                    <a href={`/api/projects/${bundle.project.id}/assets/${asset.id}`} className="nx-button sm" title="Download asset"><Download size={13} /></a>
+                  </div>
+                ))}
+                {!assets.length && <div className="py-2 text-[11.5px] nx-muted">No assets yet. Generated images and PDF reports will appear here.</div>}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {rightTab === "terminal" && (
+          <div className="ws-terminal-tab">
+            <div className="flex items-center justify-between px-3 py-2 text-[11px] font-bold text-slate-300">
+              <span className="inline-flex items-center gap-2"><Terminal size={13} /> Build output {latestBuild && <span className={latestBuild.status === "success" ? "text-emerald-400" : "text-rose-400"}>({latestBuild.status} · {latestBuild.durationMs}ms)</span>}</span>
+              <button className="nx-button sm primary" onClick={runBuild} disabled={building}>{building ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />} Run build</button>
+            </div>
+            <div className="ws-terminal-body">
+              {latestBuild ? <>
+                <pre className="m-0 whitespace-pre-wrap text-slate-300">{latestBuild.output}</pre>
+                {latestBuild.diagnostics.filter((d) => d.severity === "error").map((d, i) => <div key={i} className="mt-1 text-rose-400">{d.file ? `${d.file}${d.line ? `:${d.line}` : ""}: ` : ""}{d.message}</div>)}
+              </> : <div className="text-slate-400">No build output yet. Click Run build to validate and compile source files.</div>}
+            </div>
+            <div className="border-t border-white/10 px-3 py-2">
+              <div className="text-[11px] font-bold text-slate-300">Build history</div>
+              <div className="mt-1.5 max-h-44 space-y-1 overflow-y-auto">
+                {bundle.builds.map((b) => (
+                  <div key={b.id} className="flex items-center gap-2 rounded-lg bg-white/5 px-2 py-1.5 text-[11px] text-slate-300">
+                    <span className={`nx-pill ${b.status === "success" ? "success" : "error"}`} style={{ fontSize: 9 }}>{b.status}</span>
+                    <span>preview v{b.previewVersion} · {b.durationMs}ms</span>
+                    <span className="ml-auto text-slate-500">{new Date(b.createdAt).toLocaleString()}</span>
+                  </div>
+                ))}
+                {!bundle.builds.length && <div className="py-2 text-[11px] text-slate-500">No builds recorded yet.</div>}
+              </div>
+            </div>
+          </div>
+        )}
       </aside>
     </div>
 
