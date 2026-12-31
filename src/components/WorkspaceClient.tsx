@@ -114,7 +114,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       const w = raw ? Number(raw) : NaN;
       if (Number.isFinite(w)) return Math.min(900, Math.max(380, w));
     } catch { /* ignore */ }
-    return 540;
+    return 0; // 0 = auto responsive preview width until the user drags the divider
   });
   const [resizing, setResizing] = useState(false);
   const [preference, setPreference] = useState("auto");
@@ -235,7 +235,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       e.preventDefault();
       setResizing(true);
       const startX = e.clientX;
-      const start = previewWidth;
+      const start = previewWidth || document.querySelector(".ws-right")?.getBoundingClientRect().width || 540;
       const move = (ev: PointerEvent) => setPreviewWidth(Math.min(900, Math.max(380, start - (ev.clientX - startX))));
       const up = () => {
         setResizing(false);
@@ -526,7 +526,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     fileGroups.set(group, [...(fileGroups.get(group) || []), file]);
   }
 
-  return <div className={`ws-shell ${resizing ? "resizing" : ""}`} style={{ ["--ws-preview" as string]: `${previewWidth}px` }}>
+  return <div className={`ws-shell ${resizing ? "resizing" : ""}`} style={previewWidth > 0 ? { ["--ws-preview" as string]: `${previewWidth}px` } : undefined}>
     <header className="ws-topbar ws-topbar-dark">
       <div className="flex min-w-0 items-center gap-2.5">
         <button className="nx-button sm ghost" style={{ padding: "7px 8px" }} onClick={() => setDrawerOpen((v) => !v)} title="Projects & chats" aria-label="Toggle projects and chats panel" aria-expanded={drawerOpen}><PanelLeft size={16} /></button>
