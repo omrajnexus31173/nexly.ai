@@ -135,7 +135,9 @@ export async function runAgentSession(input: {
       ? "Preview artifact storage is unavailable right now; the preview will be regenerated from source files when opened."
       : "Preview is ready in the Live Preview tab.";
     responseText = result.status === "success"
-      ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged files: ${[...changedPaths].join(", ") || "build verification only"}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
+      ? (changedPaths.size
+        ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged/created files: ${[...changedPaths].join(", ")}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
+        : `Your existing app was rebuilt and verified (v${result.previewVersion}), but I did not create or change the app you asked for — no files were modified.\n\n${patchSummary}\n\n${previewNote}`)
       : `The build failed. Problems found:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo preview was made. See "Build details" under the preview.`;
     modelLabel = "NEXLY Local Architect";
     await emit({ type: "final", message: responseText });
@@ -186,6 +188,9 @@ export async function runAgentSession(input: {
         await emit({ type: "fallback", message: `${candidate.label} failed (${message.slice(0, 220)}). Switching to next eligible model.` });
         if (candidate.id === "nexly-local-architect") break;
       }
+    }
+    if (mode === "build" && !changedPaths.size && responseText) {
+      responseText = "I did not change any project files and no verified build ran, so I cannot confirm this request was completed. If you expected a new app or edit, ask again, check the selected model and budget in Settings, or use a built-in app type (calculator, landing page, portfolio, to-do list, dashboard, CRUD records, forms).\n\n" + responseText;
     }
     if (!responseText && mode === "chat") {
       responseText = localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []);
