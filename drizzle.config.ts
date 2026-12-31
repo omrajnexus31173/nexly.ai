@@ -10,7 +10,9 @@ import { defineConfig } from "drizzle-kit";
 //   psql "$DATABASE_URL" -f src/db/0000_schema.sql   (fresh databases only)
 //   psql "$DATABASE_URL" -f src/db/0001_rls.sql
 //   psql "$DATABASE_URL" -f src/db/0002_conversations_assets.sql
-// The three files are fully idempotent (IF NOT EXISTS / DROP POLICY IF EXISTS)
+//   psql "$DATABASE_URL" -f src/db/0003_generation_tier.sql
+//   psql "$DATABASE_URL" -f src/db/0004_projects_generation_tier.sql
+// The files are fully idempotent (IF NOT EXISTS / DROP POLICY IF EXISTS)
 // and are also the canonical way to provision a fresh Supabase database.
 const url =
   process.env.DATABASE_URL || "postgresql://postgres:postgres@127.0.0.1:5433/postgres";
