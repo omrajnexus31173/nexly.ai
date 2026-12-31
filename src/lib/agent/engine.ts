@@ -6,7 +6,8 @@ import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
 import { safeProjectPath } from "@/lib/security";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
 import { persistBuildResult, runProjectBuild } from "./build";
-import { createDevelopmentPlan, createSpecification, generateProjectFiles, patchProjectFiles } from "./scaffold";
+import { createDevelopmentPlan, createSpecification, generateProjectFiles, patchProjectFiles, resolveTemplateSource } from "./scaffold";
+import { projectGenerationTier } from "./tiers";
 import { AGENT_TOOL_DEFINITIONS, executeAgentTool } from "./tools";
 
 function instructionsHierarchy(project: Awaited<ReturnType<typeof db.query.projects.findFirst>>, instructions: Array<{ content: string }>) {
@@ -69,6 +70,9 @@ export async function runAgentSession(input: {
   let modelLabel = "NEXLY Local Architect";
   let responseText = "";
   let patchSummary = "";
+  let generationSource = "";
+  let freshGeneration = false;
+  let lastCandidateId = "";
   const events: AgentEvent[] = [];
   const emit = async (event: AgentEvent) => {
     if (signal?.aborted) throw new DOMException("Generation stopped by user", "AbortError");
@@ -100,6 +104,8 @@ export async function runAgentSession(input: {
       await emit({ type: "tool", message: "Creating complete project structure from specification and persistent instructions" });
       fileMap = generateProjectFiles({ name: project.name, description: `${project.description}\n${prompt}`, stack: (project.stack || "react") as "react" | "html" | "next" | "node", attachments: project.attachments, instructions: activeInstructions.map((i) => i.content) });
       Object.keys(fileMap).forEach((p) => changedPaths.add(p));
+      freshGeneration = true;
+      generationSource = resolveTemplateSource({ description: `${project.description}\n${prompt}`, stack: (project.stack || "react") as "react" | "html" | "next" | "node", instructions: activeInstructions.map((i) => i.content) }).source;
       await saveFileMap(projectId, fileMap);
       await emit({ type: "diff", message: `Generated ${changedPaths.size} source files`, data: { paths: [...changedPaths] } });
     } else {
@@ -130,13 +136,16 @@ export async function runAgentSession(input: {
       }
     }
     const persisted = await persistBuildResult(userId, projectId, result);
+    if (generationSource) {
+      await db.update(projects).set({ generationSource, capabilityTier: projectGenerationTier(generationSource), updatedAt: new Date() }).where(eq(projects.id, project.id));
+    }
     project = persisted.project || project;
     const previewNote = result.previewStored === false
       ? "Preview artifact storage is unavailable right now; the preview will be regenerated from source files when opened."
       : "Preview is ready in the Live Preview tab.";
     responseText = result.status === "success"
       ? (changedPaths.size
-        ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged/created files: ${[...changedPaths].join(", ")}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
+        ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged/created files: ${[...changedPaths].join(", ")}.${freshGeneration ? " Created as a template starter with sample data — preview-session state only, no backend or database connected." : ""}\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
         : `Your existing app was rebuilt and verified (v${result.previewVersion}), but I did not create or change the app you asked for — no files were modified.\n\n${patchSummary}\n\n${previewNote}`)
       : `The build failed. Problems found:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo preview was made. See "Build details" under the preview.`;
     modelLabel = "NEXLY Local Architect";
@@ -154,6 +163,7 @@ export async function runAgentSession(input: {
     for (const candidate of candidates) {
       if (candidate.provider === "local") continue;
       modelLabel = `${candidate.label}`;
+      lastCandidateId = candidate.id;
       await emit({ type: "model", message: `Selected ${candidate.label}${fallbackFrom ? ` (fallback from ${fallbackFrom})` : ""}` });
       try {
         for (let turn = 0; turn < 6; turn++) {
@@ -198,6 +208,10 @@ export async function runAgentSession(input: {
         const freshMap = Object.fromEntries((await getProjectFiles(projectId)).map((f) => [f.path, f.content]));
         const verification = await runProjectBuild(freshProject || project, freshMap);
         await persistBuildResult(userId, projectId, verification);
+        if (verification.status === "success" && lastCandidateId) {
+          generationSource = `provider:${lastCandidateId}`;
+          await db.update(projects).set({ generationSource, capabilityTier: projectGenerationTier(generationSource), updatedAt: new Date() }).where(eq(projects.id, projectId));
+        }
         await emit({ type: "build", message: verification.output, data: { status: verification.status, diagnostics: verification.diagnostics, previewStored: verification.previewStored ?? false, previewVersion: verification.previewVersion } });
         responseText += verification.status === "success"
           ? `\n\n**Build verification:** succeeded (isolated preview v${verification.previewVersion}).`

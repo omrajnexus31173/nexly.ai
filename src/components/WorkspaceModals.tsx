@@ -15,6 +15,8 @@ export type WorkspaceProject = {
   plan: Record<string, unknown>;
   knownIssues: string[];
   lastBuildStatus: string;
+  generationSource?: string;
+  capabilityTier?: string;
   previewVersion: number;
   repositoryId: string | null;
   repositoryFullName: string | null;
