@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { modelUsageLogs, providerCredentials, userSettings } from "@/db/schema";
 import { decryptSecret } from "@/lib/security";
@@ -18,22 +18,24 @@ export interface ModelDescriptor {
   paid: boolean;
   inputCostPerMillionUsd: number;
   outputCostPerMillionUsd: number;
+  maxOutputTokens: number;
 }
 
 export const MODEL_REGISTRY: ModelDescriptor[] = [
-  { id: "nexly-local-architect", label: "NEXLY Local Architect (Deterministic)", provider: "local", codingScore: 5, reasoningScore: 5, contextWindow: 32000, supportsTools: true, supportsStreaming: true, paid: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0 },
-  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "gemini", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.3, outputCostPerMillionUsd: 2.5 },
-  { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", codingScore: 8, reasoningScore: 8, contextWindow: 128000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.27, outputCostPerMillionUsd: 1.1 },
-  { id: "gpt-4.1-mini", label: "GPT-4.1 Mini", provider: "openai", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.4, outputCostPerMillionUsd: 1.6 },
-  { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", provider: "anthropic", codingScore: 8, reasoningScore: 8, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 1.0, outputCostPerMillionUsd: 5.0 },
-  { id: "gpt-4.1", label: "GPT-4.1", provider: "openai", codingScore: 9, reasoningScore: 9, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 2.0, outputCostPerMillionUsd: 8.0 },
-  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", provider: "anthropic", codingScore: 10, reasoningScore: 10, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 3.0, outputCostPerMillionUsd: 15.0 },
+  { id: "nexly-local-architect", label: "NEXLY Local Architect (Deterministic)", provider: "local", codingScore: 5, reasoningScore: 5, contextWindow: 32000, supportsTools: true, supportsStreaming: true, paid: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0, maxOutputTokens: 4096 },
+  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "gemini", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.3, outputCostPerMillionUsd: 2.5, maxOutputTokens: 16384 },
+  { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", codingScore: 8, reasoningScore: 8, contextWindow: 128000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.27, outputCostPerMillionUsd: 1.1, maxOutputTokens: 8192 },
+  { id: "gpt-4.1-mini", label: "GPT-4.1 Mini", provider: "openai", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.4, outputCostPerMillionUsd: 1.6, maxOutputTokens: 16384 },
+  { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", provider: "anthropic", codingScore: 8, reasoningScore: 8, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 1.0, outputCostPerMillionUsd: 5.0, maxOutputTokens: 16384 },
+  { id: "gpt-4.1", label: "GPT-4.1", provider: "openai", codingScore: 9, reasoningScore: 9, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 2.0, outputCostPerMillionUsd: 8.0, maxOutputTokens: 16384 },
+  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", provider: "anthropic", codingScore: 10, reasoningScore: 10, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 3.0, outputCostPerMillionUsd: 15.0, maxOutputTokens: 16384 },
 ];
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
   toolCallId?: string;
+  toolName?: string;
   toolCalls?: ToolCallRequest[];
 }
 
@@ -75,6 +77,14 @@ export async function getProviderStatus(userId: string): Promise<{ availability:
     db.select().from(providerCredentials).where(eq(providerCredentials.userId, userId)),
   ]);
   const byProvider = new Map(stored.map((entry) => [entry.provider as ProviderId, entry]));
+  // Monthly spend is aggregated from the usage ledger so budget checks bind for
+  // BOTH credential sources (Settings user keys and server environment keys).
+  // providerCredentials.spentCents is kept as an all-time display counter only.
+  const monthStart = new Date();
+  monthStart.setDate(1);
+  monthStart.setHours(0, 0, 0, 0);
+  const spendRows = await db.select({ provider: modelUsageLogs.provider, total: sql<number>`coalesce(sum(${modelUsageLogs.costCents}), 0)` }).from(modelUsageLogs).where(and(eq(modelUsageLogs.userId, userId), eq(modelUsageLogs.status, "success"), gte(modelUsageLogs.createdAt, monthStart))).groupBy(modelUsageLogs.provider);
+  const spentByProvider = new Map(spendRows.map((row) => [row.provider, Number(row.total) || 0]));
   const availability: ProviderAvailability[] = (["openai", "anthropic", "gemini", "deepseek"] as ProviderId[]).map((provider) => {
     const row = byProvider.get(provider);
     const envKey = envKeyFor(provider);
@@ -84,7 +94,7 @@ export async function getProviderStatus(userId: string): Promise<{ availability:
       source: row?.apiKeyEncrypted ? "user_key" : envKey ? "environment" : undefined,
       enabled: row ? row.isEnabled && Boolean(row.apiKeyEncrypted || envKey) : Boolean(envKey),
       budgetCents: row?.budgetCents ?? 0,
-      spentCents: row?.spentCents ?? 0,
+      spentCents: spentByProvider.get(provider) ?? 0,
     };
   });
   return { availability, allowPaidModels: settings[0]?.allowPaidModels ?? false, monthlyBudgetCents: settings[0]?.monthlyBudgetCents ?? 0 };
@@ -161,7 +171,7 @@ export async function selectEligibleModels(userId: string, preference: string, t
     .filter((model) => {
       const info = status.availability.find((item) => item.provider === model.provider);
       const providerSpent = info?.spentCents ?? 0;
-      const providerBudget = info?.budgetCents ?? status.monthlyBudgetCents;
+      const providerBudget = info?.budgetCents || status.monthlyBudgetCents;
       return providerSpent < status.monthlyBudgetCents && providerSpent < providerBudget;
     })
     .sort((a, b) => {
@@ -174,14 +184,20 @@ export async function selectEligibleModels(userId: string, preference: string, t
 
 async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
   const baseUrl = (model.provider === "deepseek" ? process.env.NEXLY_DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1" : process.env.NEXLY_OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
-  const tools = messages.some((m) => m.toolCalls) ? undefined : [
-    ...toolDefs.map((tool) => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.parameters } })),
-    { type: "function", function: { name: "submit_project_plan", description: "When in PLAN mode, submit a structured architecture plan.", parameters: { type: "object", properties: { summary: { type: "string" }, architecture: { type: "string" }, features: { type: "array", items: { type: "string" } }, risks: { type: "array", items: { type: "string" } } } } } },
-  ];
+  const tools = toolDefs.length ? toolDefs.map((tool) => ({ type: "function" as const, function: { name: tool.name, description: tool.description, parameters: tool.parameters } })) : undefined;
+  const requestBody: Record<string, unknown> = {
+    model: model.id,
+    messages: messages.map(({ role, content, toolCallId, toolCalls }) => role === "tool" ? { role, content, tool_call_id: toolCallId } : role === "assistant" && toolCalls ? { role, content, tool_calls: toolCalls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } })) } : { role, content }),
+    temperature: 0.2,
+    max_tokens: model.maxOutputTokens,
+    stream: Boolean(onDelta),
+  };
+  if (tools) { requestBody.tools = tools; requestBody.tool_choice = "auto"; }
+  if (onDelta) requestBody.stream_options = { include_usage: true };
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: model.id, messages: messages.map(({ role, content, toolCallId, toolCalls }) => role === "tool" ? { role, content, tool_call_id: toolCallId } : role === "assistant" && toolCalls ? { role, content, tool_calls: toolCalls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } })) } : { role, content }), tools, tool_choice: "auto", temperature: 0.2, max_tokens: 4096, stream: Boolean(onDelta) }),
+    body: JSON.stringify(requestBody),
     signal: AbortSignal.timeout(90_000),
   });
   if (!response.ok) throw new Error(`${model.provider.toUpperCase()} HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
@@ -247,7 +263,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
   const response = await fetch(`${anthropicBase}/v1/messages`, {
     method: "POST",
     headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
-    body: JSON.stringify({ model: model.id, max_tokens: 4096, temperature: 0.2, system, messages: conversation, tools: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters })), stream: Boolean(onDelta) }),
+    body: JSON.stringify({ model: model.id, max_tokens: model.maxOutputTokens, temperature: 0.2, system, messages: conversation, ...(toolDefs.length ? { tools: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters })) } : {}), stream: Boolean(onDelta) }),
     signal: AbortSignal.timeout(90_000),
   });
   if (!response.ok) throw new Error(`Anthropic HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
@@ -295,13 +311,15 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
 
 async function callGemini(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+  const callNameById = new Map<string, string>();
+  for (const m of messages) for (const tc of m.toolCalls || []) callNameById.set(tc.id, tc.name);
   const contents = messages.filter((m) => m.role !== "system").map((m) => {
-    if (m.role === "tool") return { role: "user", parts: [{ functionResponse: { name: m.toolCalls?.[0]?.name || "tool", response: { output: m.content.slice(0, 12000) } } }] };
+    if (m.role === "tool") return { role: "user", parts: [{ functionResponse: { name: m.toolName || callNameById.get(m.toolCallId || "") || "tool", response: { output: m.content.slice(0, 12000) } } }] };
     if (m.role === "assistant" && m.toolCalls) return { role: "model", parts: [...(m.content ? [{ text: m.content }] : []), ...m.toolCalls.map((tc) => ({ functionCall: { name: tc.name, args: tc.arguments } }))] };
     return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] };
   });
   const geminiBase = (process.env.NEXLY_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
-  const requestBody = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools: [{ functionDeclarations: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, parameters: { ...tool.parameters, type: "OBJECT" } })) }], generationConfig: { temperature: 0.2, maxOutputTokens: 4096 } });
+  const requestBody = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, ...(toolDefs.length ? { tools: [{ functionDeclarations: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, parameters: { ...tool.parameters, type: "OBJECT" } })) }] } : {}), generationConfig: { temperature: 0.2, maxOutputTokens: model.maxOutputTokens } });
   const streamAction = onDelta ? ":streamGenerateContent?alt=sse" : ":generateContent";
   const response = await fetch(`${geminiBase}/v1beta/models/${model.id}${streamAction}${streamAction.includes("?") ? "&" : "?"}key=${encodeURIComponent(apiKey)}`, {
     method: "POST",
