@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS public.projects (
   plan jsonb NOT NULL DEFAULT '{}'::jsonb,
   known_issues jsonb NOT NULL DEFAULT '[]'::jsonb,
   last_build_status text NOT NULL DEFAULT 'not_built',
+  generation_source text NOT NULL DEFAULT '',
+  capability_tier text NOT NULL DEFAULT 'template-starter',
   preview_version integer NOT NULL DEFAULT 0,
   repository_id text,
   repository_full_name text,

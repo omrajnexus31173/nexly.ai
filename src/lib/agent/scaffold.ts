@@ -25,32 +25,30 @@ function humanizeSlug(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "nexly-app";
 }
 
+export const GENERIC_CATEGORY_CAPABILITIES: Record<string, string[]> = {
+  dashboard: ["Operations records (sample data)", "Searchable records & status filters", "Create, complete/reopen and remove records", "Record-value chart from the sample records"],
+  ecommerce: ["Product catalog (sample data)", "Search & category text filtering", "Local shopping cart (session only)", "Demo checkout — no payment, no order storage"],
+  website: ["Hero & story (sample copy)", "Feature highlights", "Items showcase (sample data)", "Session-only preview data"],
+  booking: ["Service catalog (sample data)", "Create booking-style records", "Status tracking", "Session-only preview data"],
+  "ai-app": ["Prompt-style records (sample data)", "Create & organize items", "Search & status controls", "Session-only preview data"],
+  api: ["Endpoint-style records (sample data)", "Create & organize items", "Search & status controls", "Session-only preview data"],
+  "web-app": ["Interactive workspace (sample data)", "Create, edit, complete and remove items", "Search, filter & status controls", "Session-only preview data"],
+};
+
+export const KIND_CAPABILITIES: Record<Exclude<AppKind, "dashboard">, string[]> = {
+  calculator: ["Working calculator that runs entirely in the browser", "Keyboard input support"],
+  "landing-page": ["Hero, features and pricing sections (sample copy)"],
+  portfolio: ["Portfolio showcase with sample projects", "About and skills sections (sample content)"],
+  todo: ["Add, complete and remove tasks", "Tasks saved in this browser (preview session only)"],
+  crud: ["Record table with sample records", "Add, edit, complete/reopen and delete records", "Search and status filter", "Session-only data — no database is connected"],
+  form: ["Form with validation and a demo submission list", "Submissions stay in this browser only — nothing is sent to a server"],
+};
+
 function deriveFeatures(description: string, category: string, instructions: string[]): string[] {
-  const lower = description.toLowerCase();
-  const defaults: Record<string, string[]> = {
-    dashboard: ["Real-time KPI overview", "Interactive revenue analytics", "Searchable records & status filters", "Create, edit and export records", "Workspace settings & team controls"],
-    ecommerce: ["Curated product catalog", "Category & live search filtering", "Interactive shopping cart drawer", "Local checkout & order summary", "Customer favorites & product quick view"],
-    website: ["Editorial hero & story", "Feature highlights", "Interactive portfolio showcase", "Client testimonials", "Working contact form"],
-    booking: ["Service catalog", "Date & time slot picker", "Instant booking confirmation", "Upcoming appointments manager", "Customer notes & reminders"],
-    "ai-app": ["Prompt workspace", "Smart response studio", "Saved prompt library", "Conversation history", "Export generated outputs"],
-    api: ["Live API endpoint explorer", "Request & response inspector", "Collection management", "Schema documentation", "Health diagnostics"],
-    "web-app": ["Interactive workspace", "Create & organize items", "Search, filter & status controls", "Persistent local data", "Activity & insights panel"],
-  };
-  const base = defaults[category] || defaults["web-app"];
-  const detected: string[] = [];
-  if (/auth|login|account|sign in/.test(lower)) detected.push("Account & access controls");
-  if (/payment|billing|stripe|checkout/.test(lower)) detected.push("Checkout & billing workflow");
-  if (/notification|alert|email/.test(lower)) detected.push("Notification center");
-  if (/report|export|csv|pdf/.test(lower)) detected.push("Exportable reports");
-  if (/calendar|schedule|date/.test(lower)) detected.push("Calendar scheduling");
-  if (/review|rating|feedback/.test(lower)) detected.push("Ratings & feedback");
-  for (const instruction of instructions.slice(0, 4)) {
-    const clean = instruction.trim().slice(0, 54);
-    if (clean && !base.some((b) => b.toLowerCase() === clean.toLowerCase()) && !detected.includes(clean)) {
-      detected.push(clean);
-    }
-  }
-  return [...base.slice(0, 4), ...detected.slice(0, 4), base[base.length - 1]].slice(0, 8);
+  // Feature claims must only promise what the generator actually builds.
+  void description;
+  void instructions;
+  return [...(GENERIC_CATEGORY_CAPABILITIES[category] || GENERIC_CATEGORY_CAPABILITIES["web-app"])];
 }
 
 export function createSpecification(input: {
@@ -75,7 +73,7 @@ export function createSpecification(input: {
     coreFeatures: features,
     designDirection: "Clean editorial layout, crisp typography, responsive surfaces, accessible controls, custom accent palette.",
     dataModel: ["id: string", "title: string", "status: string", "category: string", "value: number", "description: string", "createdAt: string"],
-    integrations: input.stack === "next" || input.stack === "node" ? ["PostgreSQL / Supabase schema", "REST API route", "GitHub sync", "Vercel deployment"] : ["Local persistence adapter", "GitHub sync", "Vercel deployment"],
+    integrations: input.stack === "next" || input.stack === "node" ? ["PostgreSQL / Supabase schema", "REST API route", "GitHub sync", "Vercel deployment"] : ["Preview-session state (no database connected)", "GitHub sync", "Vercel deployment"],
     guardrails: ["Never expose service-role keys or OAuth tokens", "Preserve existing project instructions", "Validate inputs and sanitize rendered text", "Avoid unapproved external dependencies", "Keep generated code editable and buildable"],
     sources: (input.attachments || []).map((a) => a.name),
   };
@@ -87,7 +85,7 @@ export function createDevelopmentPlan(spec: SpecObject): Record<string, unknown>
     complexity: spec.coreFeatures.length > 6 ? "moderate" : "focused",
     architecture: {
       frontend: spec.stack === "html" ? "Semantic HTML, modular CSS, vanilla JavaScript" : spec.stack === "next" ? "Next.js App Router + React client components" : spec.stack === "node" ? "Node.js HTTP API + static web dashboard" : "Vite + React + TypeScript",
-      data: "Structured local state with optional PostgreSQL schema migration",
+      data: "Preview-session state; a PostgreSQL schema file is included for optional Supabase deployment (NEXLY does not apply it automatically)",
       preview: "Isolated esbuild compilation served in sandboxed iframe",
     },
     requirementsCoverage: [...spec.coreFeatures],
@@ -97,7 +95,7 @@ export function createDevelopmentPlan(spec: SpecObject): Record<string, unknown>
     steps: [
       { phase: "01", title: "Scaffold project", details: `Initialize ${spec.stack.toUpperCase()} source files, dependencies, configuration, and README.`, files: ["package.json", spec.stack === "html" ? "index.html" : spec.stack === "next" ? "app/page.tsx" : "src/App.tsx"] },
       { phase: "02", title: "Implement domain experience", details: `Build ${spec.category.replace("-", " ")} interface with ${spec.coreFeatures.slice(0, 3).join(", ")}.`, files: spec.stack === "html" ? ["styles.css", "app.js"] : ["src/components/Workspace.tsx", "src/styles.css"] },
-      { phase: "03", title: "Data & persistence layer", details: "Wire interactive state, local persistence, and database schema for optional Supabase deployment.", files: ["supabase/schema.sql", "README.md"] },
+      { phase: "03", title: "Data & persistence layer", details: "Wire interactive state (preview-session data) and include a database schema file for optional Supabase deployment.", files: ["supabase/schema.sql", "README.md"] },
       { phase: "04", title: "Compile, diagnose & verify", details: "Run isolated browser bundle, syntax checks, and inspect diagnostics before updating preview.", files: ["dist/preview"] },
     ],
     approved: false,
@@ -190,13 +188,18 @@ td { padding: 12px; border-bottom: 1px solid var(--border); }
 .field input, .field select, .field textarea { width: 100%; border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 9px; padding: 10px; font-size: 13px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .toast { position: fixed; bottom: 20px; right: 20px; background: var(--text); color: var(--surface); padding: 11px 16px; border-radius: 10px; font-size: 12px; font-weight: 650; z-index: 60; }
+.sample-note { color: var(--muted); font-size: 12.5px; margin: 10px 2px 0; }
 .chart-bars { height: 132px; display: flex; align-items: end; gap: 9px; padding: 12px 4px 0; }
 .chart-bars div { flex: 1; background: linear-gradient(180deg, var(--secondary), var(--primary)); border-radius: 8px 8px 3px 3px; min-height: 12px; transition: height .3s; }
 .cart-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 90vw); background: var(--surface); border-left: 1px solid var(--border); padding: 22px; z-index: 45; box-shadow: -12px 0 38px rgba(0,0,0,.12); }
 .qty { display: flex; align-items: center; gap: 8px; }
 @media (max-width: 840px) {
   .app-shell { grid-template-columns: 1fr; }
-  .sidebar { display: none; }
+  .sidebar { padding: 12px 16px; gap: 10px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .nav { flex-direction: row; overflow-x: auto; padding-bottom: 4px; }
+  .nav button { white-space: nowrap; flex: none; }
+  .nav-label { display: none; }
+  .sidebar-foot { display: none; }
   .main { padding: 16px; }
   .stats { grid-template-columns: 1fr 1fr; }
   .hero-art { display: none; }
@@ -247,7 +250,6 @@ export default function App() {
   const [cart, setCart] = useState<Record<string, number>>({});
   const [form, setForm] = useState({ title: "", category: "General", status: "Active", value: 49, description: "" });
   const [toast, setToast] = useState("");
-  const [period, setPeriod] = useState("7D");
 
   useEffect(() => {
     try { localStorage.setItem(config.storageKey, JSON.stringify(items)); } catch { /* ignore */ }
@@ -269,13 +271,14 @@ export default function App() {
     const total = items.reduce((sum, item) => sum + Number(item.value || 0), 0);
     const active = items.filter((item) => item.status === "Active").length;
     return [
-      { label: "Total Items", value: String(items.length), delta: "+12.4% this month" },
-      { label: "Tracked Value", value: "$" + total.toLocaleString(), delta: "+8.2% vs prior" },
-      { label: "Active Now", value: String(active), delta: "On track" },
+      { label: "Total Items", value: String(items.length), delta: "Sample data" },
+      { label: "Tracked Value", value: "$" + total.toLocaleString(), delta: "Sample data" },
+      { label: "Active Now", value: String(active), delta: "Sample data" },
     ];
   }, [items]);
 
-  const bars = period === "30D" ? [38, 52, 46, 70, 62, 84, 78, 91, 74, 96] : period === "90D" ? [65, 42, 58, 77, 52, 88, 69, 82, 93, 100] : [35, 58, 44, 66, 55, 79, 62, 86, 73, 95];
+  const maxItemValue = Math.max(1, ...items.map((i) => Number(i.value) || 0));
+  const bars = items.slice(0, 10).map((i) => Math.max(6, Math.round(((Number(i.value) || 0) / maxItemValue) * 100)));
 
   function addItem(event: React.FormEvent) {
     event.preventDefault();
@@ -317,7 +320,7 @@ export default function App() {
         <button className={view === "insights" ? "active" : ""} onClick={() => setView("insights")}>◔ &nbsp; Insights</button>
         <button className={view === "settings" ? "active" : ""} onClick={() => setView("settings")}>⚙ &nbsp; Settings</button>
       </nav></div>
-      <div className="sidebar-foot"><strong>${escapeHtml(heading)}</strong>${escapeHtml(spec.category.replace("-", " "))} · Interactive live build<br/>Changes persist locally in this preview.</div>
+      <div className="sidebar-foot"><strong>${escapeHtml(heading)}</strong>${escapeHtml(spec.category.replace("-", " "))} · Interactive live build<br/>Preview data is session-only and resets on reload.</div>
     </aside>
     <main className="main">
       <header className="topbar">
@@ -331,10 +334,11 @@ export default function App() {
         <div><span className="eyebrow">● ${escapeHtml(copy.eyebrow)}</span><h1>${escapeHtml(heading)}</h1><p>${escapeHtml(copy.heroSubtitle)}</p></div>
         <div className="hero-art" aria-hidden="true" />
       </section>
+      <p className="sample-note">Sample data — records you add here live only in this preview session and reset on reload.</p>
       {view === "overview" && <>
         <section className="stats">{metrics.map((metric) => <StatCard key={metric.label} {...metric} />)}</section>
         <section className="card">
-          <div className="section-head" style={{ marginTop: 0 }}><h2>Performance Snapshot</h2><div className="toolbar">{["7D", "30D", "90D"].map((p) => <button key={p} className={"small-btn " + (period === p ? "active" : "")} onClick={() => setPeriod(p)}>{p}</button>)}</div></div>
+          <div className="section-head" style={{ marginTop: 0 }}><h2>Record Values</h2><span className="eyebrow">From sample records</span></div>
           <div className="chart-bars">{bars.map((height, index) => <div key={index} style={{ height: height + "%" }} title={"Period " + (index + 1) + ": " + height} />)}</div>
         </section>
         <div className="section-head"><h2>${escapeHtml(copy.itemNoun)}</h2><button className="small-btn" onClick={() => setView("items")}>View all →</button></div>
@@ -465,6 +469,12 @@ export function detectCreationRequest(prompt: string): Exclude<AppKind, "dashboa
   return null;
 }
 
+export function resolveTemplateSource(input: { description: string; stack: SupportedStack; instructions?: string[] }): { source: string; tier: "template-starter"; kind: Exclude<AppKind, "dashboard"> | null } {
+  const kind = input.stack === "node" ? null : detectAppKind(`${input.description} ${(input.instructions || []).join(" ")}`);
+  if (kind && kind !== "dashboard") return { source: `template:${kind}`, tier: "template-starter", kind };
+  return { source: "template:generic", tier: "template-starter", kind: null };
+}
+
 const KIND_BASE_CSS = `* { box-sizing: border-box; }
 body { margin: 0; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; background: #f6f7fb; color: #171821; }
 button, input, textarea, select { font-family: inherit; }
@@ -532,7 +542,7 @@ const LANDING_CSS = KIND_BASE_CSS + `
 .land-contact { text-align: center; }
 .land-contact p { color: var(--muted); max-width: 560px; margin: 8px auto 18px; line-height: 1.55; }
 .land-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 1px solid #e2e7f0; padding: 18px 0 4px; color: var(--muted); font-size: 13px; }
-@media (max-width: 640px) { .land-nav nav { display: none; } .land-hero { padding: 40px 4px 32px; } }
+@media (max-width: 640px) { .land-nav { flex-wrap: wrap; } .land-nav nav { flex-wrap: wrap; gap: 12px; } .land-hero { padding: 40px 4px 32px; } }
 `;
 
 const PORTFOLIO_CSS = KIND_BASE_CSS + `
@@ -565,7 +575,7 @@ const PORTFOLIO_CSS = KIND_BASE_CSS + `
 .pf-sent { background: #eafaf0; border: 1px solid #b8e6c9; color: #17663a; border-radius: 10px; padding: 12px 14px; max-width: 520px; }
 .pf-sample-note { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; }
 .pf-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 1px solid #e9e2f8; padding: 18px 0 4px; color: var(--muted); font-size: 13px; }
-@media (max-width: 640px) { .pf-nav nav { display: none; } }
+@media (max-width: 640px) { .pf-nav { flex-wrap: wrap; } .pf-nav nav { flex-wrap: wrap; gap: 12px; } }
 `;
 
 const TODO_CSS = KIND_BASE_CSS + `
@@ -594,38 +604,39 @@ const TODO_CSS = KIND_BASE_CSS + `
 .todo-clear { border: 0; background: none; color: #2563eb; font-weight: 700; cursor: pointer; font-size: 13px; }
 `;
 
-const CRUD_CSS = KIND_BASE_CSS + `
-.crud-shell { min-height: 100vh; background: #f4f6fa; padding: 26px 16px 44px; }
+const CRUD_CSS = KIND_BASE_CSS + `:root { --bg: #f4f6fa; --surface: #ffffff; --text: #171821; --muted: #5b6b82; --border: #e1e7f2; --primary: #0f766e; --secondary: #14b8a6; }
+body { background: var(--bg); color: var(--text); }
+.crud-shell { min-height: 100vh; background: var(--bg); padding: 26px 16px 44px; }
 .crud-wrap { max-width: 1060px; margin: 0 auto; }
 .crud-head { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
-.crud-mark { width: 40px; height: 40px; border-radius: 12px; background: #0f766e; color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 18px; }
+.crud-mark { width: 40px; height: 40px; border-radius: 12px; background: var(--primary); color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 18px; }
 .crud-head h1 { font-size: 23px; margin: 0; }
-.crud-head p { margin: 2px 0 0; color: #5b6b82; font-size: 14px; }
+.crud-head p { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
 .crud-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
-.crud-stat { background: #fff; border: 1px solid #e1e7f2; border-radius: 14px; padding: 14px 16px; }
-.crud-stat span { display: block; color: #71839a; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
+.crud-stat { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; }
+.crud-stat span { display: block; color: var(--muted); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
 .crud-stat strong { font-size: 24px; }
-.crud-card { background: #fff; border: 1px solid #e1e7f2; border-radius: 16px; padding: 18px; box-shadow: 0 10px 30px rgba(23,43,77,.05); }
+.crud-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 18px; box-shadow: 0 10px 30px rgba(23,43,77,.05); }
 .crud-toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-.crud-toolbar input, .crud-toolbar select { border: 1px solid #cfd8e6; border-radius: 10px; padding: 10px 12px; font-size: 14px; background: #fff; }
+.crud-toolbar input, .crud-toolbar select { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 14px; background: var(--surface); color: var(--text); }
 .crud-toolbar input { flex: 1; min-width: 180px; }
 .crud-table-wrap { overflow-x: auto; }
 .crud-table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 640px; }
-.crud-table th { text-align: left; color: #71839a; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; padding: 8px 10px; border-bottom: 1px solid #e6ecf4; }
-.crud-table td { padding: 11px 10px; border-bottom: 1px solid #eef2f8; vertical-align: top; }
+.crud-table th { text-align: left; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.crud-table td { padding: 11px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .crud-status { border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 700; background: #e7f6ee; color: #17663a; }
 .crud-status.completed { background: #e8edf5; color: #55607a; }
-.crud-actions button { border: 1px solid #d7dfec; background: #fff; border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 650; cursor: pointer; margin-right: 6px; }
+.crud-actions button { border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 650; cursor: pointer; margin-right: 6px; }
 .crud-actions .danger { color: #b3261e; border-color: #f0c9c6; }
-.crud-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 18px; border-top: 1px solid #edf1f7; padding-top: 16px; }
-.crud-form label { display: grid; gap: 5px; font-size: 13px; font-weight: 650; color: #42536b; }
-.crud-form input, .crud-form select, .crud-form textarea { border: 1px solid #cfd8e6; border-radius: 10px; padding: 10px 12px; font-size: 14px; width: 100%; }
+.crud-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 18px; border-top: 1px solid var(--border); padding-top: 16px; }
+.crud-form label { display: grid; gap: 5px; font-size: 13px; font-weight: 650; color: var(--muted); }
+.crud-form input, .crud-form select, .crud-form textarea { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 14px; width: 100%; background: var(--surface); color: var(--text); }
 .crud-form .wide { grid-column: 1 / -1; }
 .crud-form-buttons { display: flex; gap: 10px; align-items: end; }
-.crud-btn { background: #0f766e; color: #fff; border: 0; border-radius: 10px; padding: 11px 18px; font-weight: 700; cursor: pointer; }
-.crud-btn-ghost { background: #fff; color: #42536b; border: 1px solid #d7dfec; }
-.crud-empty { color: #71839a; text-align: center; padding: 20px 0 6px; }
-.crud-sample-note { color: #71839a; font-size: 13px; margin: 0 0 12px; }
+.crud-btn { background: var(--primary); color: #fff; border: 0; border-radius: 10px; padding: 11px 18px; font-weight: 700; cursor: pointer; }
+.crud-btn-ghost { background: var(--surface); color: var(--muted); border: 1px solid #d7dfec; }
+.crud-empty { color: var(--muted); text-align: center; padding: 20px 0 6px; }
+.crud-sample-note { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
 `;
 
 const FORM_CSS = KIND_BASE_CSS + `
@@ -986,7 +997,7 @@ export default function App() {
 
 function kindReadme(input: { name: string; description: string; stack: SupportedStack }, kind: Exclude<AppKind, "dashboard">, spec: SpecObject): string {
   const stackLine = input.stack === "html" ? "Open index.html in a browser" : input.stack === "next" ? "npm install && npm run dev" : "npm install && npm run dev";
-  return "# " + input.name + "\n\n" + input.description + "\n\nA " + APP_KIND_LABELS[kind] + " app generated by the NEXLY built-in generator (" + input.stack.toUpperCase() + " stack).\n\n## Features\n\n" + spec.coreFeatures.map((f) => "- " + f).join("\n") + "\n\n## Development\n\n" + stackLine + "\n\n## Database\n\nA Supabase/PostgreSQL migration with Row Level Security is included at supabase/schema.sql.\n";
+  return "# " + input.name + "\n\n" + input.description + "\n\nA " + APP_KIND_LABELS[kind] + " app generated by the NEXLY built-in generator (" + input.stack.toUpperCase() + " stack).\n\n## Features\n\n" + KIND_CAPABILITIES[kind].map((f) => "- " + f).join("\n") + "\n\n## Development\n\n" + stackLine + "\n\n## Database\n\nA Supabase/PostgreSQL migration with Row Level Security is included at supabase/schema.sql.\n";
 }
 
 const KIND_PORTFOLIO_PROJECTS = [
@@ -1008,7 +1019,7 @@ function kindDataContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
     description: input.description,
     kind,
     storageKey: "nexly:" + slug + ":" + kind,
-    features: spec.coreFeatures,
+    features: KIND_CAPABILITIES[kind],
   };
   if (kind === "calculator" || kind === "landing-page") {
     return "export const config = " + JSON.stringify(base, null, 2) + ";\n";
@@ -1728,7 +1739,7 @@ export const initialItems: WorkspaceItem[] = ${JSON.stringify(generateSeedItems(
   if (input.stack === "html") {
     const title = escapeHtml(input.name);
     const desc = escapeHtml(input.description);
-    const html = `<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${title}</title><link rel="stylesheet" href="styles.css"/></head><body><div class="app-shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">${escapeHtml(input.name.charAt(0).toUpperCase())}</span><span>${title}</span></div><div><div class="nav-label">Navigation</div><nav class="nav"><button class="active" data-tab="overview">◈ Overview</button><button data-tab="items">▦ ${escapeHtml(category === "ecommerce" ? "Products" : "Items")}</button><button data-tab="about">✦ About</button></nav></div><div class="sidebar-foot"><strong>${title}</strong>${desc}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">${title} / <span id="section-label">overview</span></div><button class="btn primary" id="open-modal">+ Add Item</button></header><section class="hero"><div><span class="eyebrow">● LIVE APPLICATION</span><h1>${title}</h1><p>${desc}</p></div><div class="hero-art"></div></section><section class="stats" id="stats"></section><div class="section-head"><h2>${escapeHtml(category === "ecommerce" ? "Featured Collection" : "Workspace Items")}</h2><input class="search" id="search" placeholder="Search..." /></div><section class="grid" id="items"></section><section class="card" id="about" style="display:none;margin-top:18px"><h2>Project capabilities</h2><div class="feature-strip">${spec.coreFeatures.map((feature) => `<div class="feature-pill">${escapeHtml(feature)}</div>`).join("")}</div></section></main></div><div class="modal-backdrop" id="modal" style="display:none"><div class="modal"><h3>Create item</h3><form id="item-form"><label class="field">Title<input name="title" required/></label><label class="field">Category<input name="category" value="General"/></label><label class="field">Description<textarea name="description" rows="3"></textarea></label><div class="modal-actions"><button type="button" class="btn" id="close-modal">Cancel</button><button class="btn primary">Save</button></div></form></div></div><script src="app.js"></script></body></html>`;
+    const html = `<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${title}</title><link rel="stylesheet" href="styles.css"/></head><body><div class="app-shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">${escapeHtml(input.name.charAt(0).toUpperCase())}</span><span>${title}</span></div><div><div class="nav-label">Navigation</div><nav class="nav"><button class="active" data-tab="overview">◈ Overview</button><button data-tab="items">▦ ${escapeHtml(category === "ecommerce" ? "Products" : "Items")}</button><button data-tab="about">✦ About</button></nav></div><div class="sidebar-foot"><strong>${title}</strong>${desc}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">${title} / <span id="section-label">overview</span></div><button class="btn primary" id="open-modal">+ Add Item</button></header><section class="hero"><div><span class="eyebrow">● LIVE APPLICATION</span><h1>${title}</h1><p>${desc}</p></div><div class="hero-art"></div></section><p class="sample-note">Sample data — records added here reset on reload (preview session only).</p><section class="stats" id="stats"></section><div class="section-head"><h2>${escapeHtml(category === "ecommerce" ? "Featured Collection" : "Workspace Items")}</h2><input class="search" id="search" placeholder="Search..." /></div><section class="grid" id="items"></section><section class="card" id="about" style="display:none;margin-top:18px"><h2>Project capabilities</h2><div class="feature-strip">${spec.coreFeatures.map((feature) => `<div class="feature-pill">${escapeHtml(feature)}</div>`).join("")}</div></section></main></div><div class="modal-backdrop" id="modal" style="display:none"><div class="modal"><h3>Create item</h3><form id="item-form"><label class="field">Title<input name="title" required/></label><label class="field">Category<input name="category" value="General"/></label><label class="field">Description<textarea name="description" rows="3"></textarea></label><div class="modal-actions"><button type="button" class="btn" id="close-modal">Cancel</button><button class="btn primary">Save</button></div></form></div></div><script src="app.js"></script></body></html>`;
     const js = `const STORAGE_KEY = ${JSON.stringify(`nexly:${slug}:items`)};
 const INITIAL_ITEMS = ${JSON.stringify(generateSeedItems(spec), null, 2)};
 const CONFIG = ${JSON.stringify({ name: input.name, category, features: spec.coreFeatures }, null, 2)};
@@ -1740,9 +1751,9 @@ const esc = (text) => String(text).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", 
 function render() {
   const stats = document.getElementById("stats");
   stats.innerHTML = [
-    ["Total Items", items.length, "+12.4% this month"],
-    ["Active", items.filter((i) => i.status === "Active").length, "On track"],
-    ["Total Value", "$" + items.reduce((sum, i) => sum + Number(i.value || 0), 0).toLocaleString(), "+8.2% vs prior"],
+    ["Total Items", items.length, "Sample data"],
+    ["Active", items.filter((i) => i.status === "Active").length, "Sample data"],
+    ["Total Value", "$" + items.reduce((sum, i) => sum + Number(i.value || 0), 0).toLocaleString(), "Sample data"],
   ].map(([label, value, delta]) => \`<div class="card"><div class="stat-label">\${label}</div><div class="stat-value">\${value}</div><span class="stat-delta">\${delta}</span></div>\`).join("");
   const visible = items.filter((item) => (item.title + item.description + item.category).toLowerCase().includes(query.toLowerCase()));
   document.getElementById("items").innerHTML = visible.map((item) => \`<article class="item-card"><span class="badge">\${esc(item.category)}</span><h3 class="item-title">\${esc(item.title)}</h3><p class="item-desc">\${esc(item.description)}</p><div class="item-footer"><span class="price">$\${Number(item.value || 0).toLocaleString()}</span><div class="item-actions"><button class="small-btn" data-toggle="\${esc(item.id)}">\${esc(item.status)}</button><button class="small-btn" data-delete="\${esc(item.id)}">Remove</button></div></div></article>\`).join("") || '<div class="card">No matching items.</div>';
@@ -1875,8 +1886,9 @@ export function patchProjectFiles(existing: Record<string, string>, prompt: stri
 
   const cssPath = Object.keys(files).find((p) => p.endsWith(".css"));
   if (cssPath) {
-    let css = files[cssPath];
-    let didCss = false;
+    const originalCss = files[cssPath];
+    let css = originalCss;
+    const appliedClaims: string[] = [];
     const colorMap: Array<[RegExp, string, string]> = [
       [/blue|ocean|cobalt/i, "#2563EB", "#38BDF8"],
       [/green|emerald|mint/i, "#059669", "#34D399"],
@@ -1886,38 +1898,58 @@ export function patchProjectFiles(existing: Record<string, string>, prompt: stri
     ];
     for (const [pattern, primary, secondary] of colorMap) {
       if (pattern.test(lower)) {
-        css = css.replace(/--primary:\s*[^;]+;/, `--primary: ${primary};`).replace(/--secondary:\s*[^;]+;/, `--secondary: ${secondary};`);
-        didCss = true;
-        changes.push(`Updated accent palette in ${cssPath}`);
+        if (!/--primary\s*:/.test(css)) {
+          changes.push("This app's stylesheet has no theme color variables, so no color change was applied. Edit the CSS in Code view or connect an AI provider for custom theming.");
+        } else {
+          css = css.replace(/--primary:\s*[^;]+;/, `--primary: ${primary};`).replace(/--secondary:\s*[^;]+;/, `--secondary: ${secondary};`);
+          appliedClaims.push(`Updated accent palette in ${cssPath}`);
+        }
         break;
       }
     }
     if (/dark\s*(mode|theme)/.test(lower) && !/light\s*(mode|theme)/.test(lower)) {
-      css = css.replace(/--bg:\s*[^;]+;/, "--bg: #0E1017;").replace(/--surface:\s*[^;]+;/, "--surface: #171A24;").replace(/--text:\s*[^;]+;/, "--text: #F4F5F9;").replace(/--muted:\s*[^;]+;/, "--muted: #A1A5B5;").replace(/--border:\s*[^;]+;/, "--border: #2A2E3D;");
-      didCss = true;
-      changes.push(`Applied dark theme tokens in ${cssPath}`);
+      if (!/--bg\s*:/.test(css)) {
+        changes.push("This app's stylesheet does not define theme variables, so a dark theme could not be applied. Edit the CSS in Code view or connect an AI provider for custom theming.");
+      } else {
+        css = css.replace(/--bg:\s*[^;]+;/, "--bg: #0E1017;").replace(/--surface:\s*[^;]+;/, "--surface: #171A24;").replace(/--text:\s*[^;]+;/, "--text: #F4F5F9;").replace(/--muted:\s*[^;]+;/, "--muted: #A1A5B5;").replace(/--border:\s*[^;]+;/, "--border: #2A2E3D;");
+        appliedClaims.push(`Applied dark theme tokens in ${cssPath}`);
+      }
     } else if (/light\s*(mode|theme)/.test(lower)) {
-      css = css.replace(/--bg:\s*[^;]+;/, "--bg: #F9FAFC;").replace(/--surface:\s*[^;]+;/, "--surface: #FFFFFF;").replace(/--text:\s*[^;]+;/, "--text: #171821;").replace(/--muted:\s*[^;]+;/, "--muted: #697084;").replace(/--border:\s*[^;]+;/, "--border: #E6E8F0;");
-      didCss = true;
-      changes.push(`Applied light theme tokens in ${cssPath}`);
+      if (!/--bg\s*:/.test(css)) {
+        changes.push("This app's stylesheet does not define theme variables, so a light theme could not be applied. Edit the CSS in Code view or connect an AI provider for custom theming.");
+      } else {
+        css = css.replace(/--bg:\s*[^;]+;/, "--bg: #F9FAFC;").replace(/--surface:\s*[^;]+;/, "--surface: #FFFFFF;").replace(/--text:\s*[^;]+;/, "--text: #171821;").replace(/--muted:\s*[^;]+;/, "--muted: #697084;").replace(/--border:\s*[^;]+;/, "--border: #E6E8F0;");
+        appliedClaims.push(`Applied light theme tokens in ${cssPath}`);
+      }
     }
-    if (didCss) { files[cssPath] = css; changedPaths.push(cssPath); }
+    if (css !== originalCss) {
+      files[cssPath] = css;
+      changedPaths.push(cssPath);
+      changes.push(...appliedClaims);
+    } else if (appliedClaims.length) {
+      changes.push("The requested theme values are already in effect in this stylesheet, so nothing changed.");
+    }
   }
 
   const dataPath = ["src/data.ts", "lib/data.ts"].find((p) => files[p]);
   const appPath = ["src/App.tsx", "app/workspace.tsx", "index.html"].find((p) => files[p]);
 
-  // Title / heading updates
-  const titleMatch = prompt.match(/(?:rename|change (?:the )?(?:title|heading|name)|set (?:the )?title)\s+(?:to\s+)?["']?([^"'\n.!?]{2,48})/i);
+  // Title / heading updates (only reported when the bytes actually change)
+  const titleMatch = prompt.match(/(?:rename|change|set)\s+(?:the\s+)?(?:title\s+|heading\s+|name\s+)?(?:to\s+)?["']?([^"'\n.!?]{2,48})/i);
   if (titleMatch && appPath) {
     const nextTitle = titleMatch[1].trim();
-    if (appPath.endsWith(".html")) {
-      files[appPath] = files[appPath].replace(/<h1>[\s\S]*?<\/h1>/, `<h1>${nextTitle.replace(/</g, "&lt;")}</h1>`).replace(/<title>[\s\S]*?<\/title>/, `<title>${nextTitle.replace(/</g, "&lt;")}</title>`);
-    } else {
-      files[appPath] = files[appPath].replace(/const heading = .*?;/, `const heading = ${JSON.stringify(nextTitle)};`);
+    const beforeTitle = files[appPath];
+    let afterTitle = appPath.endsWith(".html")
+      ? beforeTitle.replace(/<h1>[\s\S]*?<\/h1>/, `<h1>${nextTitle.replace(/</g, "&lt;")}</h1>`).replace(/<title>[\s\S]*?<\/title>/, `<title>${nextTitle.replace(/</g, "&lt;")}</title>`)
+      : beforeTitle.replace(/const heading = .*?;/, `const heading = ${JSON.stringify(nextTitle)};`);
+    if (afterTitle === beforeTitle && !appPath.endsWith(".html")) {
+      afterTitle = beforeTitle.replace(/<h1([^>]*)>[^<{]*<\/h1>/, `<h1$1>${nextTitle.replace(/</g, "&lt;")}</h1>`);
     }
-    changedPaths.push(appPath);
-    changes.push(`Updated heading in ${appPath}`);
+    if (afterTitle !== beforeTitle) {
+      files[appPath] = afterTitle;
+      changedPaths.push(appPath);
+      changes.push(`Updated heading in ${appPath}`);
+    }
   }
 
   // Structured feature / section additions

@@ -90,6 +90,8 @@ export const projects = pgTable(
     plan: jsonb("plan").$type<Record<string, unknown>>().default({}).notNull(),
     knownIssues: jsonb("known_issues").$type<string[]>().default([]).notNull(),
     lastBuildStatus: text("last_build_status").notNull().default("not_built"),
+    generationSource: text("generation_source").default("").notNull(),
+    capabilityTier: text("capability_tier").default("template-starter").notNull(),
     previewVersion: integer("preview_version").notNull().default(0),
     repositoryId: text("repository_id"),
     repositoryFullName: text("repository_full_name"),
