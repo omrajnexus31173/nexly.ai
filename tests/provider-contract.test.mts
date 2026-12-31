@@ -361,6 +361,20 @@ describe("provider conformance (mocked fetch)", { skip: dbOk ? false : "local DB
   const deepseek402 = () => jsonRes({ error: { message: "Insufficient Balance", type: "insufficient_balance" } }, 402);
   const deepseek401 = () => jsonRes({ error: { message: "Authentication Fails, Your api key is invalid", type: "invalid_request_error" } }, 401);
   const gemini404 = () => jsonRes({ error: { code: 404, message: "This model models/gemini-3.5-flash-lite is no longer available to new users.", status: "NOT_FOUND" } }, 404);
+  const failAllProviders = (req: CapturedRequest) => {
+    if (req.url.includes("mock-openai")) return openAiCredits();
+    if (req.url.includes("mock-anthropic")) return anthropicCredits();
+    if (req.url.includes("mock-gemini")) return gemini404();
+    if (req.url.includes("mock-deepseek")) return deepseek402();
+    throw new Error(`unexpected mock url ${req.url}`);
+  };
+  async function freshBudgetedUser(label: string) {
+    const stamp = `${label}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    const [u] = await db.insert(schema.users).values({ email: `contract-${stamp}@nexly.local`, name: "Contract Fresh", passwordHash: "x" }).returning({ id: schema.users.id });
+    await db.insert(schema.userSettings).values({ userId: u.id, allowPaidModels: true, monthlyBudgetCents: 100000 });
+    const [proj] = await db.insert(schema.projects).values({ userId: u.id, name: "Fresh Project", description: "Fresh-user engine test project" }).returning({ id: schema.projects.id });
+    return { userId: u.id, projectId: proj.id };
+  }
 
   it("classifier: credit/auth/model failures are non-retryable; rate-limit/server/timeout retry", () => {
     const cases: Array<[string, string, string, boolean]> = [
@@ -520,6 +534,55 @@ describe("provider conformance (mocked fetch)", { skip: dbOk ? false : "local DB
       );
     } finally {
       await db.delete(schema.projects).where(eq(schema.projects.id, proj.id)).catch(() => undefined);
+    }
+  });
+
+  it("engine CHAT: external failures emit exactly one classified error event; local answer is not reported as failed", async () => {
+    const { userId, projectId } = await freshBudgetedUser("chat");
+    const events: Array<{ type: string; message: string }> = [];
+    scenario = failAllProviders;
+    try {
+      const result = await engine.runAgentSession({
+        userId, projectId, prompt: "What files exist in this project?",
+        mode: "chat", preference: "auto",
+        onEvent: (e: { type: string; message: string }) => { events.push(e); },
+      });
+      const errorEvents = events.filter((e) => e.type === "error");
+      assert.equal(errorEvents.length, 1, "exactly one classified error event (no duplicates)");
+      assert.match(errorEvents[0].message, /External providers failed — this answer was produced by NEXLY Local Architect instead:/);
+      assert.match(errorEvents[0].message, /insufficient credits/);
+      assert.match(errorEvents[0].message, /model unavailable for this account/);
+      assert.ok(!/Local Architect failed/.test(errorEvents[0].message), "local fallback must not be reported as failed");
+      assert.match(result.message, /External provider failures/);
+      assert.equal(result.changedPaths.length, 0);
+    } finally {
+      await db.delete(schema.users).where(eq(schema.users.id, userId)).catch(() => undefined);
+    }
+  });
+
+  it("engine BUILD with no file changes emits exactly one classified error event alongside the honest partial answer", async () => {
+    const { userId, projectId } = await freshBudgetedUser("buildpartial");
+    const events: Array<{ type: string; message: string }> = [];
+    scenario = (req) => {
+      if (req.url.includes("mock-anthropic")) return jsonRes({ content: [{ type: "text", text: "Here is a partial text answer without tool calls." }], usage: { input_tokens: 10, output_tokens: 5 } });
+      return failAllProviders(req);
+    };
+    try {
+      const result = await engine.runAgentSession({
+        userId, projectId, prompt: "Build a bakery website with a menu",
+        mode: "build", preference: "gpt-4.1",
+        onEvent: (e: { type: string; message: string }) => { events.push(e); },
+      });
+      const errorEvents = events.filter((e) => e.type === "error");
+      assert.equal(errorEvents.length, 1, "exactly one classified error event (no duplicates)");
+      assert.match(errorEvents[0].message, /External provider failures \(no verified build ran\):/);
+      assert.match(errorEvents[0].message, /GPT-4\.1: insufficient credits — add credits to the provider account or select another model/);
+      assert.ok(!/Local Architect failed/.test(errorEvents[0].message), "fallback path must not be reported as failed");
+      assert.match(result.message, /I did not change any project files/);
+      assert.match(result.message, /Provider failures:/);
+      assert.equal(result.changedPaths.length, 0);
+    } finally {
+      await db.delete(schema.users).where(eq(schema.users.id, userId)).catch(() => undefined);
     }
   });
 });
