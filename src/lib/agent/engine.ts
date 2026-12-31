@@ -225,18 +225,30 @@ export async function runAgentSession(input: {
       if (fallbackFrom) responseText += `\n\nNote: ${fallbackFrom} failed during this session, so the result above may be incomplete.`;
     }
     const failureLines = summarizeProviderFailures(providerFailures);
+    // Exactly one classified error event per session when external
+    // failures occurred — attributed to the external providers only,
+    // never to the local fallback that may have answered instead.
+    let providerFailureErrorEmitted = false;
+    const emitProviderFailureError = async (context: string): Promise<boolean> => {
+      if (!failureLines.length || providerFailureErrorEmitted) return providerFailureErrorEmitted;
+      providerFailureErrorEmitted = true;
+      await emit({ type: "error", message: `${context}\n${failureLines.join("\n")}` });
+      return true;
+    };
     if (mode === "build" && !changedPaths.size && responseText) {
       responseText = "I did not change any project files and no verified build ran, so I cannot confirm this request was completed. If you expected a new app or edit, ask again, check the selected model and budget in Settings, or use a built-in app type (calculator, landing page, portfolio, to-do list, dashboard, CRUD records, forms).\n\n" + responseText + (failureLines.length ? `\n\nProvider failures:\n${failureLines.join("\n")}` : "");
+      await emitProviderFailureError("External provider failures (no verified build ran):");
     }
     if (!responseText && mode === "chat") {
       responseText = localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []) + (failureLines.length ? `\n\nExternal provider failures (answered locally instead):\n${failureLines.join("\n")}` : "");
       modelLabel = `NEXLY Local Architect (fallback from ${fallbackFrom || "external provider"})`;
       await emit({ type: "fallback", message: "External providers unavailable. Falling back to NEXLY Local Architect read-only context analyzer." });
+      await emitProviderFailureError("External providers failed — this answer was produced by NEXLY Local Architect instead:");
     } else if (!responseText && changedPaths.size) {
       responseText = `Applied changes to ${[...changedPaths].join(", ")} via ${modelLabel}.`;
     } else if (!responseText) {
       responseText = `All configured external providers failed${fallbackFrom ? ` (first failure: ${fallbackFrom})` : ""}.${failureLines.length ? `\n${failureLines.join("\n")}` : ""}\nTask paused safely without claiming completion. See Settings → Provider errors for details, top up provider credits or fix keys there, or select NEXLY Local Architect.`;
-      await emit({ type: "error", message: responseText });
+      if (!(await emitProviderFailureError("All configured external providers failed:"))) await emit({ type: "error", message: responseText });
     }
     await emit({ type: "final", message: responseText });
   }
