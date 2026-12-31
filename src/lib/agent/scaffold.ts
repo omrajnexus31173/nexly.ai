@@ -38,6 +38,7 @@ export const GENERIC_CATEGORY_CAPABILITIES: Record<string, string[]> = {
 export const KIND_CAPABILITIES: Record<Exclude<AppKind, "dashboard">, string[]> = {
   calculator: ["Working calculator that runs entirely in the browser", "Keyboard input support"],
   "landing-page": ["Hero, features and pricing sections (sample copy)"],
+  website: ["Multi-section business website built from your description", "Hero, about, services and contact sections (sample content)", "Mobile-friendly navigation that stays reachable on small screens", "Contact form is a demo — submissions stay in this browser session"],
   portfolio: ["Portfolio showcase with sample projects", "About and skills sections (sample content)"],
   todo: ["Add, complete and remove tasks", "Tasks saved in this browser (preview session only)"],
   crud: ["Record table with sample records", "Add, edit, complete/reopen and delete records", "Search and status filter", "Session-only data — no database is connected"],
@@ -432,11 +433,12 @@ create policy "${table}_owner_write" on public.${table} for all using (auth.uid(
 // generated code never references scaffold-only helpers at runtime.
 // ---------------------------------------------------------------------------
 
-export type AppKind = "calculator" | "landing-page" | "portfolio" | "todo" | "dashboard" | "crud" | "form";
+export type AppKind = "calculator" | "landing-page" | "portfolio" | "todo" | "dashboard" | "crud" | "form" | "website";
 
 export const APP_KIND_LABELS: Record<Exclude<AppKind, "dashboard">, string> = {
   calculator: "Calculator",
   "landing-page": "Landing page",
+  website: "Website",
   portfolio: "Portfolio",
   todo: "To-do list",
   crud: "CRUD records",
@@ -451,6 +453,7 @@ export function detectAppKind(text: string): AppKind | null {
   if (/\btodo\b|to-do|task (list|manager|tracker|app)|checklist app|things to do/i.test(lower)) return "todo";
   if (/\bcrud\b|expense tracker|budget tracker|inventory (manager|tracker|app|system)|record (manager|tracker)|manage (customers|products|inventory|employees|students|records|orders)\b/i.test(lower)) return "crud";
   if (/dashboard|admin panel|analytics (dashboard|panel)/i.test(lower)) return "dashboard";
+  if (/\bwebsite\b|\bweb site\b|\bhomepage\b|\bsite for\b|(business|company|official) (site|website|web page)/i.test(lower)) return "website";
   if (/\bform\b|survey|questionnaire|registration page|sign-?up form|contact form|feedback form|application form/i.test(lower)) return "form";
   return null;
 }
@@ -464,7 +467,7 @@ export function detectCreationRequest(prompt: string): Exclude<AppKind, "dashboa
   if (/\b(create|build|make|generate|design|develop|convert|replace)\b/.test(lower)) return kind;
   // Edit requests ("update my calculator app") must never trigger replacement.
   if (/\b(update|fix|change|modify|edit|improve|restyle|redesign|refresh|tweak|adjust|remove|delete)\b/.test(lower)) return null;
-  if (/^(a|an|the)?\s*(simple\s+|new\s+)?(calculator|landing|portfolio|todo|to-do|crud|form)\b/.test(lower)) return kind;
+  if (/^(a|an|the)?\s*(simple\s+|new\s+)?(calculator|landing|portfolio|todo|to-do|crud|form|website)\b/.test(lower)) return kind;
   if (/\b(website|web app|webapp|site|app|page|tool)\b/.test(lower)) return kind;
   return null;
 }
@@ -1035,13 +1038,501 @@ function kindDataContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
   if (kind === "crud") {
     return "export type CrudRecord = {\n  id: string;\n  title: string;\n  category: string;\n  status: string;\n  value: number;\n  description: string;\n  createdAt: string;\n};\n\nexport const config = " + JSON.stringify(base, null, 2) + ";\n\nexport const initialRecords: CrudRecord[] = " + JSON.stringify(generateSeedItems(spec), null, 2) + ";\n";
   }
+  if (kind === "website") {
+    return "export const config = " + JSON.stringify(base, null, 2) + ";\n\nexport const site = " + JSON.stringify(websiteModel(input), null, 2) + ";\n";
+  }
   base.topics = ["General question", "Support", "Sales", "Feedback"];
   return "export const config = " + JSON.stringify(base, null, 2) + ";\n";
+}
+
+type WebsiteService = { title: string; blurb: string; price: string };
+type WebsiteTestimonial = { quote: string; name: string; role: string };
+type WebsiteModel = {
+  name: string;
+  typeLabel: string;
+  tagline: string;
+  about: string;
+  services: WebsiteService[];
+  itemsTitle: string;
+  items: WebsiteService[];
+  testimonials: WebsiteTestimonial[];
+  showItems: boolean;
+  primary: string;
+  secondary: string;
+};
+type WebsiteProfile = {
+  typeLabel: string;
+  tagline: string;
+  about: string;
+  services: WebsiteService[];
+  itemsTitle: string;
+  items: WebsiteService[];
+  itemsByDefault: boolean;
+  palette: [string, string];
+  testimonials: WebsiteTestimonial[];
+};
+
+const WEBSITE_PROFILES: Record<string, WebsiteProfile> = {
+  bakery: {
+    typeLabel: "Bakery & Café",
+    tagline: "Freshly baked custom cakes and bakes, made to order at {name}.",
+    about: "{name} is a neighbourhood baking studio crafting custom cakes, fresh breads and celebration bakes. Everything is mixed, baked and finished in-house — tell us the occasion and we will bake something memorable.",
+    services: [
+      { title: "Custom Celebration Cakes", blurb: "Birthdays, weddings and events — tell us your theme, flavours and date.", price: "from $45" },
+      { title: "Fresh Breads & Bakes", blurb: "Sourdough, croissants and seasonal specials, out of the oven daily.", price: "from $4" },
+      { title: "Café & Coffee", blurb: "A cosy corner for coffee, cake slices and a slow morning.", price: "" },
+      { title: "Orders & Catering", blurb: "Pre-order for pickup, or ask about catering for your event.", price: "" },
+    ],
+    itemsTitle: "Menu favourites",
+    items: [
+      { title: "Signature Chocolate Cake", blurb: "Rich layers with seasonal fruit — piped message included.", price: "$38" },
+      { title: "Sourdough Loaf", blurb: "Slow-fermented, baked fresh every morning.", price: "$6" },
+      { title: "Butter Croissant", blurb: "Flaky, golden and best warm.", price: "$4" },
+      { title: "Celebration Cupcakes (6)", blurb: "Assorted flavours in a gift box.", price: "$24" },
+      { title: "Blueberry Muffin", blurb: "Baked with real blueberries.", price: "$4" },
+      { title: "Fresh Fruit Tart", blurb: "Crisp shell, vanilla cream, seasonal fruit.", price: "$7" },
+    ],
+    itemsByDefault: true,
+    palette: ["#b45309", "#f59e0b"],
+    testimonials: [
+      { quote: "The birthday cake was stunning and tasted even better — guests kept asking where it was from.", name: "Priya S.", role: "Regular customer" },
+      { quote: "Best croissants in the neighbourhood, and custom orders are always ready on time.", name: "Daniel M.", role: "Café regular" },
+      { quote: "We ordered a wedding cake tasting box and were sold immediately.", name: "Ana & Tom", role: "Newlyweds" },
+    ],
+  },
+  food: {
+    typeLabel: "Restaurant & Kitchen",
+    tagline: "Fresh, generous plates made daily at {name}.",
+    about: "{name} serves fresh, flavourful food made from scratch every day. Whether it is a family dinner, a quick lunch or a celebration, expect generous portions and honest prices.",
+    services: [
+      { title: "Dine-In", blurb: "A relaxed room, a full menu and food made to order.", price: "" },
+      { title: "Takeaway & Delivery", blurb: "Order ahead and your food will be hot and ready.", price: "" },
+      { title: "Private Events", blurb: "Book the space for birthdays and small celebrations.", price: "from $150" },
+      { title: "Weekly Specials", blurb: "Ask about this week's chef specials and seasonal dishes.", price: "" },
+    ],
+    itemsTitle: "Menu favourites",
+    items: [
+      { title: "Chef's Special Thali", blurb: "A little of everything, the house way.", price: "$14" },
+      { title: "Grilled Sharing Platter", blurb: "Made for the table, served sizzling.", price: "$18" },
+      { title: "Fresh Handmade Pasta", blurb: "Rolled daily, tossed in seasonal sauce.", price: "$13" },
+      { title: "Seasonal Soup of the Day", blurb: "Ask your server what is simmering.", price: "$6" },
+      { title: "House Dessert", blurb: "Ask for today's sweet finish.", price: "$7" },
+      { title: "Signature Mocktail", blurb: "Fresh, fizzy and made in-house.", price: "$5" },
+    ],
+    itemsByDefault: true,
+    palette: ["#b91c1c", "#f59e0b"],
+    testimonials: [
+      { quote: "Consistently excellent — the specials alone are worth the trip.", name: "Marcus L.", role: "Weekend regular" },
+      { quote: "Booked for a family dinner of twelve and everything was seamless.", name: "Sofia R.", role: "Event guest" },
+      { quote: "Fresh, fast and genuinely friendly. Our new local favourite.", name: "James K.", role: "Lunch regular" },
+    ],
+  },
+  beauty: {
+    typeLabel: "Salon & Beauty Studio",
+    tagline: "Hair, skin and styling that leaves you feeling your best — at {name}.",
+    about: "{name} is a beauty studio for effortless everyday styling and full occasion glam. Our stylists listen first, then create a look that suits you.",
+    services: [
+      { title: "Haircut & Styling", blurb: "Cut, finish and styling tailored to your hair.", price: "from $35" },
+      { title: "Colour & Balayage", blurb: "Natural dimension or bold new colour, with care.", price: "from $85" },
+      { title: "Manicure & Pedicure", blurb: "Tidy, polish and a proper pamper.", price: "from $45" },
+      { title: "Bridal & Event Styling", blurb: "Trials, on-the-day hair and makeup for your party.", price: "from $120" },
+    ],
+    itemsTitle: "Popular packages",
+    items: [
+      { title: "Signature Cut & Finish", blurb: "Consultation, cut, wash and style.", price: "$35" },
+      { title: "Spa Day Ritual", blurb: "Facial, mani-pedi and head massage.", price: "$95" },
+      { title: "Bridal Trial Session", blurb: "Hair and makeup trial before the day.", price: "$60" },
+      { title: "Keratin Treatment", blurb: "Smooth, frizz-free finish that lasts.", price: "$110" },
+    ],
+    itemsByDefault: false,
+    palette: ["#be185d", "#f472b6"],
+    testimonials: [
+      { quote: "Finally a salon that listens. My hair has never looked better.", name: "Elena V.", role: "Client since 2022" },
+      { quote: "Booked the bridal package and felt calm and gorgeous all day.", name: "Meera P.", role: "Bride" },
+      { quote: "Clean, kind and incredibly talented team.", name: "Joanna B.", role: "Regular client" },
+    ],
+  },
+  fitness: {
+    typeLabel: "Gym & Fitness Studio",
+    tagline: "Stronger every week — training, classes and coaching at {name}.",
+    about: "{name} helps you build strength, fitness and habits that stick. No judgement, no showing off — just good coaching and a welcoming floor.",
+    services: [
+      { title: "Personal Training", blurb: "1-on-1 coaching built around your goals.", price: "$50/session" },
+      { title: "Group Classes", blurb: "HIIT, strength and mobility — every level welcome.", price: "$15/class" },
+      { title: "Yoga & Mobility", blurb: "Move better, recover faster, breathe easier.", price: "$12/class" },
+      { title: "Nutrition Coaching", blurb: "Simple plans that fit real life.", price: "$40" },
+    ],
+    itemsTitle: "Memberships",
+    items: [
+      { title: "Monthly Membership", blurb: "Full gym access, all classes included.", price: "$45" },
+      { title: "Quarterly Membership", blurb: "Three months, better value.", price: "$110" },
+      { title: "Annual Membership", blurb: "Our best per-month price.", price: "$399" },
+      { title: "Student Plan", blurb: "Monthly access with student ID.", price: "$32" },
+    ],
+    itemsByDefault: true,
+    palette: ["#15803d", "#22c55e"],
+    testimonials: [
+      { quote: "Down 8kg and stronger than ever. The coaches actually care.", name: "Rohan D.", role: "Member" },
+      { quote: "Welcoming from day one — I never feel out of place here.", name: "Sarah W.", role: "Member" },
+      { quote: "The 6am class changed my routine for good.", name: "Tom H.", role: "Member" },
+    ],
+  },
+  clinic: {
+    typeLabel: "Clinic & Wellness",
+    tagline: "Caring, professional treatment at {name}.",
+    about: "{name} provides calm, professional care with clear explanations and honest pricing. Book a consultation and we will talk through your options.",
+    services: [
+      { title: "General Consultation", blurb: "A thorough first look at your concern.", price: "$40" },
+      { title: "Dental Care & Cleaning", blurb: "Check-ups, cleaning and gentle treatment.", price: "from $80" },
+      { title: "Physiotherapy", blurb: "Rehab and pain care with a personal plan.", price: "$55/day" },
+      { title: "Preventive Health Check", blurb: "Basics covered, results explained clearly.", price: "$70" },
+    ],
+    itemsTitle: "Treatments & pricing",
+    items: [
+      { title: "General Consultation", blurb: "First visit assessment and plan.", price: "$40" },
+      { title: "Dental Cleaning", blurb: "Scale, polish and check-up.", price: "$80" },
+      { title: "Physio Session", blurb: "45 minutes with your therapist.", price: "$55" },
+      { title: "Full Health Check", blurb: "Core checks plus a doctor review.", price: "$70" },
+    ],
+    itemsByDefault: false,
+    palette: ["#0f766e", "#2dd4bf"],
+    testimonials: [
+      { quote: "Explained everything clearly and never rushed the appointment.", name: "Mrs. Alvarez", role: "Patient" },
+      { quote: "My back pain improved within three sessions. Highly recommended.", name: "Kiran S.", role: "Physio patient" },
+      { quote: "Kind, professional and spotless.", name: "David O.", role: "Patient" },
+    ],
+  },
+  coaching: {
+    typeLabel: "Coaching & Classes",
+    tagline: "Learn faster with expert guidance at {name}.",
+    about: "{name} helps students and professionals learn properly — small groups, personal feedback and a plan you can actually follow.",
+    services: [
+      { title: "1-on-1 Coaching", blurb: "Fully personalised sessions at your pace.", price: "$60/hr" },
+      { title: "Group Workshops", blurb: "Small groups, hands-on practice.", price: "$25" },
+      { title: "Exam Preparation", blurb: "Structured prep with mock tests.", price: "$45/hr" },
+      { title: "Personal Study Plans", blurb: "A week-by-week plan that fits your life.", price: "$30" },
+    ],
+    itemsTitle: "Programmes",
+    items: [
+      { title: "Crash Course", blurb: "Intensive, short-format learning.", price: "$199" },
+      { title: "Weekend Workshop", blurb: "Two focused days, real outcomes.", price: "$49" },
+      { title: "Monthly Mentoring", blurb: "Ongoing guidance and check-ins.", price: "$149" },
+    ],
+    itemsByDefault: false,
+    palette: ["#4f46e5", "#818cf8"],
+    testimonials: [
+      { quote: "My grades jumped a whole level in one term. Brilliant teacher.", name: "Aisha K.", role: "Student" },
+      { quote: "Clear, patient and very well organised.", name: "Mr. Bennett", role: "Parent" },
+      { quote: "The study plan finally made revision feel doable.", name: "Lucas F.", role: "Student" },
+    ],
+  },
+  realestate: {
+    typeLabel: "Real Estate",
+    tagline: "Find the home that fits your life with {name}.",
+    about: "{name} helps buyers, sellers and renters move with confidence — honest valuations, local knowledge and support from viewing to keys.",
+    services: [
+      { title: "Buy a Home", blurb: "Shortlists, viewings and negotiation handled.", price: "" },
+      { title: "Sell Your Property", blurb: "Pricing, photos and marketing that performs.", price: "" },
+      { title: "Free Valuation", blurb: "What is your home worth today?", price: "Free" },
+      { title: "Home Loan Assistance", blurb: "We connect you with trusted lenders.", price: "" },
+    ],
+    itemsTitle: "Featured listings",
+    items: [
+      { title: "Sunny 3-Bed Family Home", blurb: "Garden, garage and a bright kitchen.", price: "$245,000" },
+      { title: "City Apartment with Balcony", blurb: "Central, modern and low-maintenance.", price: "$168,000" },
+      { title: "Studio near Campus", blurb: "Perfect first property or rental.", price: "$92,000" },
+      { title: "Heritage Cottage", blurb: "Character home in a quiet street.", price: "$310,000" },
+    ],
+    itemsByDefault: true,
+    palette: ["#1e40af", "#3b82f6"],
+    testimonials: [
+      { quote: "Sold our home above asking within a week. Superb service.", name: "The Patels", role: "Sellers" },
+      { quote: "Found us our first home without the stress.", name: "Grace N.", role: "First-time buyer" },
+      { quote: "Honest advice at every step. We would not go elsewhere.", name: "Oliver T.", role: "Buyer" },
+    ],
+  },
+  retail: {
+    typeLabel: "Shop & Boutique",
+    tagline: "Thoughtfully chosen pieces at {name} — new arrivals every week.",
+    about: "{name} is an independent shop stocking pieces we love and use ourselves — quality materials, fair prices and staff who actually help.",
+    services: [
+      { title: "New Arrivals Weekly", blurb: "Fresh stock every week — follow us in-store.", price: "" },
+      { title: "Personal Styling Help", blurb: "Free in-store help picking the right pieces.", price: "Free" },
+      { title: "Custom Orders", blurb: "Can't find it? We will try to source it.", price: "" },
+      { title: "Easy Exchanges", blurb: "Changed your mind? Easy, no-quibble exchanges.", price: "" },
+    ],
+    itemsTitle: "Shop favourites",
+    items: [
+      { title: "Everyday Canvas Tote", blurb: "Sturdy,roomy and goes with everything.", price: "$29" },
+      { title: "Handcrafted Scarf", blurb: "Soft weave in seasonal colours.", price: "$24" },
+      { title: "Ceramic Mug Set", blurb: "Set of two, made by local potters.", price: "$32" },
+      { title: "Weekend Backpack", blurb: "Padded straps, laptop sleeve.", price: "$64" },
+      { title: "Scented Soy Candle", blurb: "Hand-poured, 40-hour burn.", price: "$16" },
+    ],
+    itemsByDefault: true,
+    palette: ["#7c3aed", "#c084fc"],
+    testimonials: [
+      { quote: "My favourite shop in town — quality pieces and lovely staff.", name: "Hannah G.", role: "Regular customer" },
+      { quote: "Ordered a tote and it arrived beautifully packed.", name: "Yusuf A.", role: "Online customer" },
+      { quote: "The styling help was genuinely useful, not pushy at all.", name: "Claire D.", role: "Customer" },
+    ],
+  },
+  agency: {
+    typeLabel: "Design & Creative Studio",
+    tagline: "{name} designs brands and websites people remember.",
+    about: "{name} is a small creative studio working with ambitious businesses — strategy, design and build under one roof, no account-manager telephone games.",
+    services: [
+      { title: "Brand Identity", blurb: "Logo, type and a look that fits your market.", price: "from $499" },
+      { title: "Web Design & Build", blurb: "Fast, modern sites that convert.", price: "from $899" },
+      { title: "Social & Content", blurb: "Campaigns and content people share.", price: "from $299/mo" },
+      { title: "Logo & Print", blurb: "Print-ready design, handled end to end.", price: "from $199" },
+    ],
+    itemsTitle: "Recent work",
+    items: [
+      { title: "Brand Refresh", blurb: "New identity for a regional café chain.", price: "" },
+      { title: "E-commerce Website", blurb: "Online store for a fashion boutique.", price: "" },
+      { title: "Startup Landing Page", blurb: "Waitlist page that converted at 18%.", price: "" },
+    ],
+    itemsByDefault: false,
+    palette: ["#111827", "#f59e0b"],
+    testimonials: [
+      { quote: "They understood our business immediately. Sales followed.", name: "Nadia R.", role: "Founder" },
+      { quote: "Beautiful work, delivered on time, zero drama.", name: "Chris P.", role: "Marketing lead" },
+      { quote: "Our new site finally matches the quality of our product.", name: "The Lopez family", role: "Retail owners" },
+    ],
+  },
+  business: {
+    typeLabel: "Local Business",
+    tagline: "Quality work and friendly service at {name}.",
+    about: "{name} is a local business built on quality work, honest pricing and word-of-mouth recommendations. Tell us what you need — chances are we can help.",
+    services: [
+      { title: "Free Consultation", blurb: "Tell us what you need; advice with no obligation.", price: "Free" },
+      { title: "Custom Projects", blurb: "One-off jobs done properly, quoted up front.", price: "" },
+      { title: "Support & Maintenance", blurb: "Ongoing help so things keep running smoothly.", price: "" },
+      { title: "Workshops & Training", blurb: "Practical sessions for teams and individuals.", price: "" },
+    ],
+    itemsTitle: "What we offer",
+    items: [
+      { title: "Consultation", blurb: "A free first conversation about your needs.", price: "Free" },
+      { title: "Custom Project", blurb: "Scoped, quoted and delivered properly.", price: "" },
+      { title: "Ongoing Support", blurb: "Monthly help when you need it.", price: "" },
+    ],
+    itemsByDefault: false,
+    palette: ["#4f46e5", "#06b6d4"],
+    testimonials: [
+      { quote: "Reliable, fairly priced and a pleasure to deal with.", name: "Morgan J.", role: "Customer" },
+      { quote: "Did exactly what was promised, on time.", name: "Fatima Z.", role: "Customer" },
+      { quote: "We now send all our work their way.", name: "The Greenwoods", role: "Repeat client" },
+    ],
+  },
+};
+
+function websiteProfileKey(text: string): string {
+  if (/bakery|baking|patisserie|cake/.test(text)) return "bakery";
+  if (/restaurant|cafe|café|coffee|kitchen|diner|bistro|pizza|burger|tandoor|food truck|eatery/.test(text)) return "food";
+  if (/salon|barber|beauty|spa|makeup|hair studio|nail/.test(text)) return "beauty";
+  if (/gym|fitness|yoga|workout|crossfit/.test(text)) return "fitness";
+  if (/clinic|dental|dentist|doctor|physio|therapy|medical|wellness/.test(text)) return "clinic";
+  if (/coach|tutor|tuition|academy|institute|courses|classes|lessons/.test(text)) return "coaching";
+  if (/real estate|property|realtor|estate agent/.test(text)) return "realestate";
+  if (/boutique|fashion|clothing|jewellery|jewelry|handmade|retail/.test(text)) return "retail";
+  if (/agency|design studio|marketing|branding|creative studio|digital studio|consulting/.test(text)) return "agency";
+  return "business";
+}
+
+function websiteModel(input: { name: string; description: string }): WebsiteModel {
+  const text = (input.name + " " + input.description).toLowerCase();
+  const profile = WEBSITE_PROFILES[websiteProfileKey(text)] || WEBSITE_PROFILES.business;
+  const fill = (value: string) => value.split("{name}").join(input.name);
+  let primary = profile.palette[0];
+  let secondary = profile.palette[1];
+  const colorMap: Array<[RegExp, string, string]> = [
+    [/blue|ocean|cobalt|sky blue/i, "#2563eb", "#38bdf8"],
+    [/green|emerald|mint/i, "#059669", "#34d399"],
+    [/purple|violet|indigo/i, "#6d28d9", "#a78bfa"],
+    [/pink|rose/i, "#db2777", "#f472b6"],
+    [/orange|amber|gold|brown/i, "#c2410c", "#f59e0b"],
+    [/red|maroon|crimson/i, "#b91c1c", "#f87171"],
+    [/teal|turquoise/i, "#0f766e", "#2dd4bf"],
+    [/black|charcoal/i, "#171717", "#525252"],
+  ];
+  for (const [pattern, p, sec] of colorMap) {
+    if (pattern.test(text)) { primary = p; secondary = sec; break; }
+  }
+  const showItems = profile.itemsByDefault || /menu|products|shop|pricing|prices|packages|listings|collection|programmes|programs|dishes|membership/.test(text);
+  return {
+    name: input.name,
+    typeLabel: profile.typeLabel,
+    tagline: fill(profile.tagline),
+    about: fill(profile.about),
+    services: profile.services,
+    itemsTitle: profile.itemsTitle,
+    items: profile.items,
+    testimonials: profile.testimonials,
+    showItems,
+    primary,
+    secondary,
+  };
+}
+
+function websiteCss(primary: string, secondary: string): string {
+  return KIND_BASE_CSS + `:root { --bg: #faf9f7; --surface: #ffffff; --ink: #1c1917; --muted: #57534e; --border: #e7e2dc; --primary: ${primary}; --secondary: ${secondary}; }
+.web-shell { min-height: 100vh; background: var(--bg); color: var(--ink); }
+.web-nav { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--surface); position: sticky; top: 0; z-index: 5; }
+.web-brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 800; font-size: 17px; text-decoration: none; margin-right: auto; }
+.web-mark { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg, var(--primary), var(--secondary)); color: #fff; display: grid; place-items: center; font-weight: 800; flex: none; }
+.web-links { display: flex; gap: 18px; flex-wrap: wrap; }
+.web-links a { text-decoration: none; color: var(--muted); font-size: 14px; font-weight: 600; }
+.web-links a:hover { color: var(--primary); }
+.web-btn { display: inline-block; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 10px; padding: 10px 18px; font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer; }
+.web-btn-primary { background: linear-gradient(135deg, var(--primary), var(--secondary)); border: 0; color: #fff; }
+.web-hero { padding: 72px 24px 64px; text-align: center; background: linear-gradient(135deg, var(--primary), var(--secondary)); color: #fff; }
+.web-eyebrow { display: inline-block; background: rgba(255,255,255,.18); border-radius: 999px; padding: 5px 14px; font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; margin: 0 0 18px; }
+.web-hero h1 { font-size: clamp(32px, 6vw, 54px); margin: 0 0 14px; letter-spacing: -.02em; }
+.web-tagline { font-size: clamp(16px, 2.4vw, 20px); max-width: 640px; margin: 0 auto 26px; opacity: .92; line-height: 1.5; }
+.web-ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+.web-hero .web-btn:not(.web-btn-primary) { background: rgba(255,255,255,.16); border-color: rgba(255,255,255,.35); color: #fff; }
+.web-section { max-width: 1080px; margin: 0 auto; padding: 56px 24px 8px; }
+.web-section h2 { font-size: 28px; margin: 0 0 18px; letter-spacing: -.01em; }
+.web-about { font-size: 17px; line-height: 1.65; color: #44403c; max-width: 760px; }
+.web-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; }
+.web-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 20px; margin: 0; }
+.web-card h3 { margin: 0 0 8px; font-size: 17px; }
+.web-card p { margin: 0; color: var(--muted); line-height: 1.55; font-size: 14.5px; }
+.web-price { margin-top: 12px !important; font-weight: 800; color: var(--primary) !important; font-size: 15px !important; }
+.web-quote blockquote { margin: 10px 0 14px; font-size: 15.5px; line-height: 1.6; color: var(--ink); }
+.web-quote figcaption { display: flex; flex-direction: column; gap: 2px; }
+.web-quote figcaption span { color: var(--muted); font-size: 13px; }
+.web-stars { color: var(--secondary); letter-spacing: 2px; font-size: 14px; }
+.web-sample-note { color: var(--muted); font-size: 12.5px; margin: 14px 2px 0; }
+.web-contact { padding-bottom: 48px; }
+.web-form { display: grid; gap: 12px; max-width: 560px; margin-top: 16px; }
+.web-form input, .web-form textarea { border: 1px solid var(--border); border-radius: 10px; padding: 12px; font-size: 15px; background: var(--surface); color: var(--ink); width: 100%; }
+.web-sent-list { margin-top: 20px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 20px; max-width: 560px; }
+.web-sent { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; border-radius: 12px; padding: 12px 16px; max-width: 560px; }
+.web-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 28px 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; margin-top: 48px; }
+@media (max-width: 640px) {
+  .web-nav { padding: 12px 16px; gap: 12px; }
+  .web-links { gap: 12px; }
+  .web-hero { padding: 48px 18px 44px; }
+  .web-section { padding: 40px 18px 4px; }
+}
+`;
+}
+
+const WEBSITE_CSS = websiteCss("#4f46e5", "#06b6d4");
+
+function websiteComponent(): string {
+  return `import React, { useState } from "react";
+import { config, site } from "./data";
+
+export default function App() {
+  const year = new Date().getFullYear();
+  const [sent, setSent] = useState<Array<{ name: string; message: string }>>([]);
+  const [form, setForm] = useState({ name: "", email: "", message: "" });
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!form.name.trim() || !form.message.trim()) return;
+    setSent((prev) => [{ name: form.name.trim(), message: form.message.trim() }, ...prev]);
+    setForm({ name: "", email: "", message: "" });
+  };
+  return (
+    <div className="web-shell">
+      <header className="web-nav">
+        <a className="web-brand" href="#top"><span className="web-mark">{site.name.charAt(0).toUpperCase() || "W"}</span>{site.name}</a>
+        <nav className="web-links">
+          <a href="#about">About</a>
+          <a href="#services">Services</a>
+          {site.showItems ? <a href="#items">{site.itemsTitle}</a> : null}
+          <a href="#reviews">Reviews</a>
+          <a href="#contact">Contact</a>
+        </nav>
+        <a className="web-btn web-btn-primary" href="#contact">Get in touch</a>
+      </header>
+      <main id="top">
+        <section className="web-hero">
+          <p className="web-eyebrow">{site.typeLabel}</p>
+          <h1>{site.name}</h1>
+          <p className="web-tagline">{site.tagline}</p>
+          <div className="web-ctas">
+            <a className="web-btn web-btn-primary" href="#contact">Contact us</a>
+            <a className="web-btn" href="#services">See services</a>
+          </div>
+        </section>
+        <section id="about" className="web-section">
+          <h2>About {site.name}</h2>
+          <p className="web-about">{site.about}</p>
+          <p className="web-sample-note">Sample content — replace this text, prices and reviews with your real business details.</p>
+        </section>
+        <section id="services" className="web-section">
+          <h2>What we do</h2>
+          <div className="web-grid">
+            {site.services.map((svc) => (
+              <article key={svc.title} className="web-card">
+                <h3>{svc.title}</h3>
+                <p>{svc.blurb}</p>
+                {svc.price ? <p className="web-price">{svc.price}</p> : null}
+              </article>
+            ))}
+          </div>
+        </section>
+        {site.showItems ? (
+          <section id="items" className="web-section">
+            <h2>{site.itemsTitle}</h2>
+            <div className="web-grid">
+              {site.items.map((item) => (
+                <article key={item.title} className="web-card">
+                  <h3>{item.title}</h3>
+                  <p>{item.blurb}</p>
+                  {item.price ? <p className="web-price">{item.price}</p> : null}
+                </article>
+              ))}
+            </div>
+            <p className="web-sample-note">Sample prices shown for illustration.</p>
+          </section>
+        ) : null}
+        <section id="reviews" className="web-section">
+          <h2>Kind words</h2>
+          <div className="web-grid">
+            {site.testimonials.map((t) => (
+              <figure key={t.name} className="web-card web-quote">
+                <div className="web-stars">★★★★★</div>
+                <blockquote>{t.quote}</blockquote>
+                <figcaption><strong>{t.name}</strong><span>{t.role}</span></figcaption>
+              </figure>
+            ))}
+          </div>
+          <p className="web-sample-note">Sample reviews — replace with real customer feedback.</p>
+        </section>
+        <section id="contact" className="web-section web-contact">
+          <h2>Contact {site.name}</h2>
+          <p>Questions, bookings or custom orders? Send a message below.</p>
+          <form className="web-form" onSubmit={submit}>
+            <input required placeholder="Your name" aria-label="Your name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            <input type="email" placeholder="Email (optional)" aria-label="Email (optional)" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
+            <textarea required rows={4} placeholder="Your message" aria-label="Your message" value={form.message} onChange={(e) => setForm({ ...form, message: e.target.value })} />
+            <button className="web-btn web-btn-primary" type="submit">Send message</button>
+          </form>
+          <p className="web-sample-note">Demo form: messages stay in this browser session only — nothing is sent to a server.</p>
+          {sent.length ? (
+            <div className="web-sent-list">
+              <h3>Messages received this session</h3>
+              {sent.map((m, i) => <p key={i}><strong>{m.name}:</strong> {m.message}</p>)}
+            </div>
+          ) : null}
+        </section>
+      </main>
+      <footer className="web-foot"><span>© {year} {site.name}</span><span>Sample content · Built with NEXLY</span></footer>
+    </div>
+  );
+}
+`;
 }
 
 const KIND_COMPONENT_BUILDERS: Record<Exclude<AppKind, "dashboard">, () => string> = {
   calculator: calculatorComponent,
   "landing-page": landingComponent,
+  website: websiteComponent,
   portfolio: portfolioComponent,
   todo: todoComponent,
   crud: crudComponent,
@@ -1051,6 +1542,7 @@ const KIND_COMPONENT_BUILDERS: Record<Exclude<AppKind, "dashboard">, () => strin
 const KIND_CSS: Record<Exclude<AppKind, "dashboard">, string> = {
   calculator: CALCULATOR_CSS,
   "landing-page": LANDING_CSS,
+  website: WEBSITE_CSS,
   portfolio: PORTFOLIO_CSS,
   todo: TODO_CSS,
   crud: CRUD_CSS,
@@ -1620,6 +2112,37 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
     return { html, js };
   }
 
+  if (kind === "website") {
+    const m = websiteModel(input);
+    const card = (entry: WebsiteService) => "<article class=\"web-card\"><h3>" + escapeHtml(entry.title) + "</h3><p>" + escapeHtml(entry.blurb) + "</p>" + (entry.price ? "<p class=\"web-price\">" + escapeHtml(entry.price) + "</p>" : "") + "</article>";
+    const serviceCards = m.services.map(card).join("");
+    const itemCards = m.items.map(card).join("");
+    const reviewCards = m.testimonials.map((t) => "<figure class=\"web-card web-quote\"><div class=\"web-stars\">★★★★★</div><blockquote>" + escapeHtml(t.quote) + "</blockquote><figcaption><strong>" + escapeHtml(t.name) + "</strong><span>" + escapeHtml(t.role) + "</span></figcaption></figure>").join("");
+    const itemsSection = m.showItems ? "<section id=\"items\" class=\"web-section\"><h2>" + escapeHtml(m.itemsTitle) + "</h2><div class=\"web-grid\">" + itemCards + "</div><p class=\"web-sample-note\">Sample prices shown for illustration.</p></section>" : "";
+    const itemsLink = m.showItems ? "<a href=\"#items\">" + escapeHtml(m.itemsTitle) + "</a>" : "";
+    const html = head(input.name) +
+      "<div class=\"web-shell\">" +
+      "<header class=\"web-nav\"><a class=\"web-brand\" href=\"#top\"><span class=\"web-mark\">" + escapeHtml(m.name.charAt(0).toUpperCase() || "W") + "</span>" + escapeHtml(m.name) + "</a>" +
+      "<nav class=\"web-links\"><a href=\"#about\">About</a><a href=\"#services\">Services</a>" + itemsLink + "<a href=\"#reviews\">Reviews</a><a href=\"#contact\">Contact</a></nav>" +
+      "<a class=\"web-btn web-btn-primary\" href=\"#contact\">Get in touch</a></header>" +
+      "<main id=\"top\">" +
+      "<section class=\"web-hero\"><p class=\"web-eyebrow\">" + escapeHtml(m.typeLabel) + "</p><h1>" + escapeHtml(m.name) + "</h1><p class=\"web-tagline\">" + escapeHtml(m.tagline) + "</p><div class=\"web-ctas\"><a class=\"web-btn web-btn-primary\" href=\"#contact\">Contact us</a><a class=\"web-btn\" href=\"#services\">See services</a></div></section>" +
+      "<section id=\"about\" class=\"web-section\"><h2>About " + escapeHtml(m.name) + "</h2><p class=\"web-about\">" + escapeHtml(m.about) + "</p><p class=\"web-sample-note\">Sample content — replace this text, prices and reviews with your real business details.</p></section>" +
+      "<section id=\"services\" class=\"web-section\"><h2>What we do</h2><div class=\"web-grid\">" + serviceCards + "</div></section>" +
+      itemsSection +
+      "<section id=\"reviews\" class=\"web-section\"><h2>Kind words</h2><div class=\"web-grid\">" + reviewCards + "</div><p class=\"web-sample-note\">Sample reviews — replace with real customer feedback.</p></section>" +
+      "<section id=\"contact\" class=\"web-section web-contact\"><h2>Contact " + escapeHtml(m.name) + "</h2><p>Questions, bookings or custom orders? Send a message below.</p>" +
+      "<form id=\"web-form\" class=\"web-form\"><input required type=\"text\" name=\"name\" placeholder=\"Your name\" aria-label=\"Your name\"/><input type=\"email\" name=\"email\" placeholder=\"Email (optional)\" aria-label=\"Email (optional)\"/><textarea required name=\"message\" rows=\"4\" placeholder=\"Your message\" aria-label=\"Your message\"></textarea><button class=\"web-btn web-btn-primary\" type=\"submit\">Send message</button></form>" +
+      "<p class=\"web-sample-note\">Demo form: messages stay in this browser session only — nothing is sent to a server.</p>" +
+      "<p class=\"web-sent\" id=\"web-sent\" style=\"display:none\">Thanks — noted. (Demo only: nothing was sent anywhere.)</p></section>" +
+      "</main>" +
+      "<footer class=\"web-foot\"><span>© <span data-year></span> " + escapeHtml(m.name) + "</span><span>Sample content · Built with NEXLY</span></footer>" +
+      "</div>" + foot;
+    const js = "document.querySelectorAll(\"[data-year]\").forEach((el) => { el.textContent = new Date().getFullYear(); });\n" +
+      "const webForm = document.getElementById(\"web-form\");\n" +
+      "if (webForm) webForm.onsubmit = (event) => { event.preventDefault(); const sent = document.getElementById(\"web-sent\"); if (sent) sent.style.display = \"block\"; webForm.reset(); };\n";
+    return { html, js };
+  }
   // portfolio
   const portfolioProjects = KIND_PORTFOLIO_PROJECTS;
   const projectCards = portfolioProjects.map((p) => "<article class=\"pf-card\"><span class=\"pf-tag\">" + escapeHtml(p.tag) + "</span><h3>" + escapeHtml(p.title) + "</h3><p>" + escapeHtml(p.description) + "</p></article>").join("");
@@ -1677,7 +2200,8 @@ export function generateKindFiles(kind: Exclude<AppKind, "dashboard">, input: { 
   if (input.stack === "node") return null;
   const slug = humanizeSlug(input.name);
   const data = kindDataContent(kind, input, slug, spec);
-  const css = KIND_CSS[kind];
+  const website = kind === "website" ? websiteModel(input) : null;
+  const css = website ? websiteCss(website.primary, website.secondary) : KIND_CSS[kind];
   if (input.stack === "html") {
     const { html, js } = htmlKindContent(kind, input, slug, spec);
     return {
