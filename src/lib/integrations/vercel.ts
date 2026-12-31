@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { integrations, projects } from "@/db/schema";
 import { getOwnedProject } from "@/lib/projects";
-import { createOAuthState, decryptSecret, encryptSecret, recordAudit } from "@/lib/security";
+import { createOAuthState, decryptSecret, encryptSecret, HttpError, recordAudit } from "@/lib/security";
 
 export async function getVercelIntegration(userId: string) {
   const [row] = await db.select().from(integrations).where(and(eq(integrations.userId, userId), eq(integrations.provider, "vercel"))).limit(1);
@@ -20,7 +20,7 @@ export function isVercelOauthConfigured() {
 
 export function getVercelAuthorizeUrl(userId: string) {
   const { clientId } = vercelOauthConfig();
-  if (!clientId) throw new Error("Vercel OAuth is not configured on this server. Connect using an access token in Settings.");
+  if (!clientId) throw new HttpError("Vercel OAuth is not configured on this server. Connect using an access token in Settings.", 503);
   const redirectUri = `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/api/integrations/vercel/callback`;
   const state = createOAuthState("vercel", userId);
   return `https://vercel.com/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}&scope=conversations list_deployments create_deployments create_projects read_write`;
@@ -32,7 +32,7 @@ export async function connectVercelWithToken(userId: string, token: string) {
     headers: { Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok) throw new Error("Vercel token validation failed (HTTP " + response.status + ")");
+  if (!response.ok) throw new HttpError("Vercel token validation failed (HTTP " + response.status + "). Check the token and try again.", 400);
   const profile = await response.json() as { user?: { id: string; username: string; email?: string; name?: string }; id?: string; username?: string; email?: string };
   const user = profile.user || { id: profile.id, username: profile.username, email: profile.email };
   await db.insert(integrations).values({
@@ -52,7 +52,7 @@ export async function connectVercelWithToken(userId: string, token: string) {
 
 export async function completeVercelOauth(userId: string, code: string) {
   const { clientId, clientSecret } = vercelOauthConfig();
-  if (!clientId || !clientSecret) throw new Error("Vercel OAuth credentials are missing");
+  if (!clientId || !clientSecret) throw new HttpError("Vercel OAuth credentials are missing", 503);
   const redirectUri = `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/api/integrations/vercel/callback`;
   const response = await fetch("https://api.vercel.com/v2/oauth/access_token", {
     method: "POST",
@@ -61,7 +61,7 @@ export async function completeVercelOauth(userId: string, code: string) {
     signal: AbortSignal.timeout(15_000),
   });
   const data = await response.json() as { access_token?: string; error?: string };
-  if (!data.access_token) throw new Error(data.error || "Vercel OAuth token exchange failed");
+  if (!data.access_token) throw new HttpError(data.error || "Vercel OAuth token exchange failed", 502);
   const result = await connectVercelWithToken(userId, data.access_token);
   const [row] = await db.select().from(integrations).where(and(eq(integrations.userId, userId), eq(integrations.provider, "vercel"))).limit(1);
   if (row) await db.update(integrations).set({ metadata: { ...(row.metadata as Record<string, unknown>), authMode: "oauth" } }).where(eq(integrations.id, row.id));
@@ -70,7 +70,7 @@ export async function completeVercelOauth(userId: string, code: string) {
 
 async function vercelFetch(userId: string, endpoint: string, init: RequestInit = {}) {
   const integration = await getVercelIntegration(userId);
-  if (!integration) throw new Error("Vercel is not connected. Add a Vercel access token in Settings.");
+  if (!integration) throw new HttpError("Vercel is not connected. Add a Vercel access token in Settings.", 400);
   const apiBase = (process.env.NEXLY_VERCEL_API_URL || "https://api.vercel.com").replace(/\/+$/, "");
   const response = await fetch(`${apiBase}${endpoint}`, {
     ...init,
@@ -81,7 +81,7 @@ async function vercelFetch(userId: string, endpoint: string, init: RequestInit =
   let data: Record<string, unknown> = {};
   try { data = JSON.parse(text); } catch { data = { raw: text.slice(0, 300) }; }
   const errorInfo = data.error as { message?: string } | undefined;
-  if (!response.ok) throw new Error(`Vercel API HTTP ${response.status}: ${String(errorInfo?.message || data.message || text).slice(0, 260)}`);
+  if (!response.ok) throw new HttpError(`Vercel API HTTP ${response.status}: ${String(errorInfo?.message || data.message || text).slice(0, 260)}`, 502);
   return data;
 }
 
@@ -93,12 +93,12 @@ export async function listVercelProjects(userId: string) {
 }
 
 export async function deployToVercel(userId: string, projectId: string, options: { authorized: boolean; target?: "preview" | "production"; projectName?: string; env?: Array<{ key: string; value: string }> }) {
-  if (!options.authorized) throw new Error("Explicit authorization is required before deploying to Vercel.");
+  if (!options.authorized) throw new HttpError("Explicit authorization is required before deploying to Vercel.", 400);
   const project = await getOwnedProject(userId, projectId);
-  if (project.lastBuildStatus !== "success") throw new Error("A verified successful build is required before Vercel deployment.");
-  if (!project.repositoryId || !project.repositoryFullName) throw new Error("Link a GitHub repository to this project before deploying to Vercel.");
+  if (project.lastBuildStatus !== "success") throw new HttpError("A verified successful build is required before Vercel deployment.", 400);
+  if (!project.repositoryId || !project.repositoryFullName) throw new HttpError("Link a GitHub repository to this project before deploying to Vercel.", 400);
   const repoId = Number(project.repositoryId);
-  if (!Number.isFinite(repoId)) throw new Error("Invalid GitHub repository ID");
+  if (!Number.isFinite(repoId)) throw new HttpError("Invalid GitHub repository ID", 400);
   const projectName = (options.projectName || project.name).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || `nexly-${project.id.slice(0, 8)}`;
   let vercelProjectId = project.vercelProjectId;
   if (!vercelProjectId) {
@@ -117,7 +117,7 @@ export async function deployToVercel(userId: string, projectId: string, options:
   }
   if (options.env?.length) {
     for (const variable of options.env.slice(0, 12)) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]{1,80}$/.test(variable.key)) throw new Error(`Invalid environment variable name: ${variable.key}`);
+      if (!/^[A-Za-z_][A-Za-z0-9_]{1,80}$/.test(variable.key)) throw new HttpError(`Invalid environment variable name: ${variable.key}`, 400);
       await vercelFetch(userId, `/v9/projects/${encodeURIComponent(vercelProjectId)}/env`, {
         method: "POST",
         body: JSON.stringify({ key: variable.key, value: variable.value, type: "encrypted", target: options.target === "production" ? ["production"] : ["preview", "development"] }),
@@ -137,7 +137,7 @@ export async function deployToVercel(userId: string, projectId: string, options:
 
 export async function refreshVercelDeployment(userId: string, projectId: string) {
   const [project] = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userId))).limit(1);
-  if (!project) throw new Error("Project not found");
+  if (!project) throw new HttpError("Project not found", 404);
   if (!project.vercelDeploymentId) return { state: project.deploymentState, url: project.deploymentUrl, events: [] };
   const data = await vercelFetch(userId, `/v13/deployments/${encodeURIComponent(project.vercelDeploymentId)}`) as { readyState?: string; status?: string; url?: string; alias?: string[] };
   const rawState = String(data.readyState || data.status || "UNKNOWN").toUpperCase();

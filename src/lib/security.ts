@@ -129,9 +129,58 @@ export async function recordAudit(userId: string | null, projectId: string | nul
   }
 }
 
+export class HttpError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function postgresErrorCode(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+const NETWORK_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
+
+function hasNetworkError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && NETWORK_CODES.has(code)) return true;
+    if (current instanceof TypeError && current.message === "fetch failed") return true;
+    if ((current as { name?: unknown }).name === "TimeoutError") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 export function apiErrorResponse(error: unknown): Response {
-  const status = typeof error === "object" && error !== null && "status" in error && typeof error.status === "number" ? error.status : 500;
-  const message = error instanceof Error ? error.message : "Unexpected server error";
+  // A malformed UUID (or other invalid identifier) reaches PostgreSQL and
+  // fails with 22P02; answer a clean 404 instead of leaking raw SQL.
+  if (postgresErrorCode(error) === "22P02") {
+    return Response.json({ error: "Resource not found" }, { status: 404 });
+  }
+  // request.json() throws SyntaxError on malformed bodies.
+  if (error instanceof SyntaxError) {
+    return Response.json({ error: "Invalid request body" }, { status: 400 });
+  }
+  // Upstream network failures (undici fetch errors) become a clean 502.
+  if (hasNetworkError(error)) {
+    return Response.json({ error: "Could not reach an external service. Please try again shortly." }, { status: 502 });
+  }
+  const hasStatus = typeof error === "object" && error !== null && "status" in error && typeof error.status === "number";
+  const status = hasStatus ? (error as { status: number }).status : 500;
+  const rawMessage = error instanceof Error ? error.message : "Unexpected server error";
   if (status >= 500) console.error("API error:", error);
+  // Errors carrying an explicit status have safe, user-facing messages.
+  // Unexpected 500s stay generic in production so internals never leak.
+  const message = status >= 500 && !hasStatus && process.env.NODE_ENV === "production" ? "Unexpected server error" : rawMessage;
   return Response.json({ error: message }, { status });
 }

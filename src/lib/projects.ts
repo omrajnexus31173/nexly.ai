@@ -15,6 +15,7 @@ import {
 import { ApiAuthError } from "./auth";
 
 export async function getOwnedProject(userId: string, projectId: string): Promise<Project> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) throw new ApiAuthError("Project not found", 404);
   const [project] = await db
     .select()
     .from(projects)
