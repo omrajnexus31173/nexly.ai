@@ -16,6 +16,7 @@ process.env.NEXLY_ANTHROPIC_BASE_URL = "https://mock-anthropic.invalid";
 process.env.NEXLY_GEMINI_BASE_URL = "https://mock-gemini.invalid";
 
 const providers = await import("../src/lib/ai/providers.ts");
+const engine = await import("../src/lib/agent/engine.ts");
 const schema = await import("../src/db/schema.ts");
 const { db, pool } = await import("../src/db/index.ts");
 const { AGENT_TOOL_DEFINITIONS } = await import("../src/lib/agent/tools.ts");
@@ -94,6 +95,7 @@ function toolNames(body: Record<string, unknown>): string[] {
 // ---------- fixtures ----------
 let budgetedUser = "";
 let noPaidUser = "";
+let otherUser = "";
 const ENV_KEYS = ["OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"] as const;
 
 before(async () => {
@@ -102,10 +104,13 @@ before(async () => {
   const stamp = Date.now();
   const [u1] = await db.insert(schema.users).values({ email: `contract-budget-${stamp}@nexly.local`, name: "Contract Budget", passwordHash: "x" }).returning({ id: schema.users.id });
   const [u2] = await db.insert(schema.users).values({ email: `contract-nopaid-${stamp}@nexly.local`, name: "Contract NoPaid", passwordHash: "x" }).returning({ id: schema.users.id });
+  const [u3] = await db.insert(schema.users).values({ email: `contract-other-${stamp}@nexly.local`, name: "Contract Other", passwordHash: "x" }).returning({ id: schema.users.id });
   budgetedUser = u1.id;
   noPaidUser = u2.id;
+  otherUser = u3.id;
   await db.insert(schema.userSettings).values({ userId: budgetedUser, allowPaidModels: true, monthlyBudgetCents: 1000 });
   await db.insert(schema.userSettings).values({ userId: noPaidUser, allowPaidModels: false, monthlyBudgetCents: 0 });
+  await db.insert(schema.userSettings).values({ userId: otherUser, allowPaidModels: true, monthlyBudgetCents: 100000 });
   // User-key credential for Anthropic (must win over env key).
   await db.insert(schema.providerCredentials).values({
     userId: budgetedUser, provider: "anthropic", apiKeyEncrypted: encryptSecret("test-user-anthropic-key"),
@@ -119,6 +124,7 @@ after(async () => {
   if (dbOk && budgetedUser) {
     await db.delete(schema.users).where(eq(schema.users.id, budgetedUser)).catch(() => undefined);
     await db.delete(schema.users).where(eq(schema.users.id, noPaidUser)).catch(() => undefined);
+    await db.delete(schema.users).where(eq(schema.users.id, otherUser)).catch(() => undefined);
   }
 });
 
@@ -128,7 +134,8 @@ describe("provider conformance (mocked fetch)", { skip: dbOk ? false : "local DB
     assert.equal(model("deepseek-chat").maxOutputTokens, 8192);
     assert.equal(model("gpt-4.1-mini").maxOutputTokens, 16384);
     assert.equal(model("claude-sonnet-4-5").maxOutputTokens, 16384);
-    assert.equal(model("gemini-2.5-flash").maxOutputTokens, 16384);
+    assert.equal(model("gemini-3.5-flash-lite").maxOutputTokens, 16384);
+    assert.equal(providers.MODEL_REGISTRY.some((m) => m.id === "gemini-2.5-flash"), false, "deprecated gemini-2.5-flash removed from registry");
   });
 
   it("OpenAI: tools survive into turn 2 (D1), no submit_project_plan (D6), cap applied (D5)", async () => {
@@ -236,9 +243,9 @@ describe("provider conformance (mocked fetch)", { skip: dbOk ? false : "local DB
         ] } }],
         usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 9 },
       });
-      const result = await providers.invokeModel(budgetedUser, null, model("gemini-2.5-flash"), multiTurn(withToolName) as never, AGENT_TOOL_DEFINITIONS);
+      const result = await providers.invokeModel(budgetedUser, null, model("gemini-3.5-flash-lite"), multiTurn(withToolName) as never, AGENT_TOOL_DEFINITIONS);
       const req = lastReq();
-      assert.match(req.url, /mock-gemini\.invalid\/v1beta\/models\/gemini-2\.5-flash:generateContent/);
+      assert.match(req.url, /mock-gemini\.invalid\/v1beta\/models\/gemini-3\.5-flash-lite:generateContent/);
       const contents = req.body.contents as Array<Record<string, unknown>>;
       const fr = contents.flatMap((c) => (c.parts as Array<Record<string, unknown>>)).find((p) => p.functionResponse) as Record<string, unknown>;
       assert.equal((fr.functionResponse as Record<string, unknown>).name, "create_file", withToolName ? "toolName path" : "id lookup path");
@@ -255,7 +262,7 @@ describe("provider conformance (mocked fetch)", { skip: dbOk ? false : "local DB
     scenario = () => sseRes([
       'data: {"candidates":[{"content":{"parts":[{"text":"hi"},{"functionCall":{"name":"list_files","args":{}}}]}}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":13}}\n\n',
     ]);
-    const result = await providers.invokeModel(budgetedUser, null, model("gemini-2.5-flash"), multiTurn() as never, AGENT_TOOL_DEFINITIONS, async () => undefined);
+    const result = await providers.invokeModel(budgetedUser, null, model("gemini-3.5-flash-lite"), multiTurn() as never, AGENT_TOOL_DEFINITIONS, async () => undefined);
     assert.equal(result.toolCalls.length, 1);
     assert.equal(result.toolCalls[0].name, "list_files");
     assert.equal(result.inputTokens, 11);
@@ -329,13 +336,190 @@ describe("provider conformance (mocked fetch)", { skip: dbOk ? false : "local DB
     assert.equal(requests.length, 2);
   });
 
-  it("circuit breaker opens after repeated failures and resets on success path (existing behaviour intact)", async () => {
-    providers.resetCircuitBreaker("gpt-4.1-mini");
-    providers.recordModelFailure("gpt-4.1-mini");
-    providers.recordModelFailure("gpt-4.1-mini");
-    providers.recordModelFailure("gpt-4.1-mini");
-    assert.equal(providers.getCircuitState("gpt-4.1-mini").open, true);
-    providers.resetCircuitBreaker("gpt-4.1-mini");
-    assert.equal(providers.getCircuitState("gpt-4.1-mini").open, false);
+  it("circuit breaker is user-scoped, opens after 3 failures, resets; hard failures trip instantly", async () => {
+    const u = budgetedUser, m = "gpt-4.1-mini";
+    providers.resetCircuitBreaker(u, m);
+    providers.recordModelFailure(u, m);
+    providers.recordModelFailure(u, m);
+    assert.equal(providers.getCircuitState(u, m).open, false);
+    providers.recordModelFailure(u, m);
+    assert.equal(providers.getCircuitState(u, m).open, true);
+    assert.equal(providers.getCircuitState(otherUser, m).open, false, "one user's failures never disable another user");
+    providers.resetCircuitBreaker(u, m);
+    assert.equal(providers.getCircuitState(u, m).open, false);
+    providers.recordModelFailure(u, m, true);
+    assert.equal(providers.getCircuitState(u, m).open, true, "hard failure trips the breaker immediately");
+    providers.resetCircuitBreaker(u, m);
+    assert.equal(providers.getCircuitState(u, m).open, false);
+  });
+
+  // ---- F1-F4: classification, persistent cooldowns, isolation, reporting ----
+  const kindOf = (e: unknown) => (e as { providerErrorKind?: string })?.providerErrorKind;
+  const openAiCredits = () => jsonRes({ error: { message: "You have no credits remaining. Add credits to continue.", type: "insufficient_quota", code: "insufficient_quota" } }, 429);
+  const openAiRateLimited = () => jsonRes({ error: { message: "Rate limit reached. Please slow down.", type: "rate_limit_error" } }, 429);
+  const anthropicCredits = () => jsonRes({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API." } }, 400);
+  const deepseek402 = () => jsonRes({ error: { message: "Insufficient Balance", type: "insufficient_balance" } }, 402);
+  const deepseek401 = () => jsonRes({ error: { message: "Authentication Fails, Your api key is invalid", type: "invalid_request_error" } }, 401);
+  const gemini404 = () => jsonRes({ error: { code: 404, message: "This model models/gemini-3.5-flash-lite is no longer available to new users.", status: "NOT_FOUND" } }, 404);
+
+  it("classifier: credit/auth/model failures are non-retryable; rate-limit/server/timeout retry", () => {
+    const cases: Array<[string, string, string, boolean]> = [
+      ["openai", 'OPENAI HTTP 429: {"error":{"message":"You have no credits remaining"}}', "credit_exhausted", false],
+      ["openai", "OPENAI HTTP 429: Rate limit reached", "rate_limited", true],
+      ["anthropic", "Anthropic HTTP 400: Your credit balance is too low", "credit_exhausted", false],
+      ["deepseek", "DEEPSEEK HTTP 402: Insufficient Balance", "credit_exhausted", false],
+      ["deepseek", "DEEPSEEK HTTP 401: Authentication Fails, Your api key is invalid", "auth_invalid", false],
+      ["gemini", "Gemini HTTP 404: This model is no longer available to new users", "model_unavailable", false],
+      ["openai", "OPENAI HTTP 503: upstream busy", "server_error", true],
+      ["openai", "The operation was aborted due to timeout", "timeout", true],
+      ["openai", "something odd happened", "unknown", false],
+    ];
+    for (const [provider, text, kind, retryable] of cases) {
+      const got = providers.classifyProviderError(provider, text);
+      assert.equal(got.kind, kind, text);
+      assert.equal(got.retryable, retryable, text);
+    }
+  });
+
+  it("summarizeProviderFailures renders classified, actionable lines", () => {
+    const lines = providers.summarizeProviderFailures([
+      { modelId: "gpt-4.1-mini", label: "GPT-4.1 Mini", kind: "credit_exhausted" },
+      { modelId: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", kind: "model_unavailable" },
+      { modelId: "deepseek-chat", label: "DeepSeek Chat", kind: "auth_invalid" },
+    ]);
+    assert.match(lines[0], /GPT-4\.1 Mini: insufficient credits — add credits/);
+    assert.match(lines[1], /model unavailable for this account — select a different model/);
+    assert.match(lines[2], /API key rejected — check or replace the API key/);
+  });
+
+  it("genuine rate limit (429) IS retried and then succeeds", async () => {
+    requests.length = 0;
+    let calls = 0;
+    scenario = () => {
+      calls += 1;
+      return calls === 1 ? openAiRateLimited() : jsonRes({ choices: [{ message: { content: "recovered" } }], usage: { prompt_tokens: 3, completion_tokens: 2 } });
+    };
+    const result = await providers.invokeModel(budgetedUser, null, model("gpt-4.1"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS);
+    assert.equal(result.text, "recovered");
+    assert.equal(requests.length, 2);
+  });
+
+  it("timeouts are retried once and surface kind=timeout", async () => {
+    requests.length = 0;
+    scenario = () => { throw new Error("The operation was aborted due to timeout"); };
+    await assert.rejects(
+      providers.invokeModel(budgetedUser, null, model("gpt-4.1"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS),
+      (e: unknown) => { assert.equal(kindOf(e), "timeout"); return true; },
+    );
+    assert.equal(requests.length, 2);
+  });
+
+  it("OpenAI insufficient-credits 429 is NOT retried (kind=credit_exhausted, 1 attempt)", async () => {
+    requests.length = 0;
+    scenario = openAiCredits;
+    await assert.rejects(
+      providers.invokeModel(budgetedUser, null, model("gpt-4.1-mini"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS),
+      (e: unknown) => { assert.equal(kindOf(e), "credit_exhausted"); return true; },
+    );
+    assert.equal(requests.length, 1);
+  });
+
+  it("Anthropic credit-balance 400 and DeepSeek 402/401 are single-attempt hard failures", async () => {
+    requests.length = 0;
+    scenario = anthropicCredits;
+    await assert.rejects(providers.invokeModel(budgetedUser, null, model("claude-haiku-4-5"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS),
+      (e: unknown) => { assert.equal(kindOf(e), "credit_exhausted"); return true; });
+    assert.equal(requests.length, 1);
+    requests.length = 0;
+    scenario = deepseek402;
+    await assert.rejects(providers.invokeModel(budgetedUser, null, model("deepseek-chat"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS),
+      (e: unknown) => { assert.equal(kindOf(e), "credit_exhausted"); return true; });
+    assert.equal(requests.length, 1);
+    requests.length = 0;
+    scenario = deepseek401;
+    await assert.rejects(providers.invokeModel(budgetedUser, null, model("deepseek-chat"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS),
+      (e: unknown) => { assert.equal(kindOf(e), "auth_invalid"); return true; });
+    assert.equal(requests.length, 1);
+  });
+
+  it("Gemini 404 on gemini-3.5-flash-lite is a single-attempt model_unavailable", async () => {
+    requests.length = 0;
+    scenario = gemini404;
+    await assert.rejects(providers.invokeModel(budgetedUser, null, model("gemini-3.5-flash-lite"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS),
+      (e: unknown) => { assert.equal(kindOf(e), "model_unavailable"); return true; });
+    assert.equal(requests.length, 1);
+    assert.match(lastReq().url, /models\/gemini-3\.5-flash-lite:generateContent/);
+  });
+
+  it("hard-failure cooldown excludes the model for its owner only and expires", async () => {
+    // budgetedUser hard-failed gpt-4.1-mini (credits) in the test above.
+    const explicit = await providers.selectEligibleModels(budgetedUser, "openai", 5);
+    assert.equal(explicit.candidates.length, 0);
+    assert.match(explicit.reason || "", /temporarily unavailable.*insufficient credits/);
+    const autoOwner = await providers.selectEligibleModels(budgetedUser, "auto", 5);
+    assert.ok(!autoOwner.candidates.some((c) => c.id === "gpt-4.1-mini"), "owner auto-selection excludes cooled model");
+    const autoOther = await providers.selectEligibleModels(otherUser, "auto", 5);
+    assert.ok(autoOther.candidates.some((c) => c.id === "gpt-4.1-mini"), "other user unaffected (isolation)");
+    assert.equal(providers.getCircuitState(budgetedUser, "gpt-4.1-mini").open, true);
+    assert.equal(providers.getCircuitState(otherUser, "gpt-4.1-mini").open, false);
+    // Expire the persistent cooldown (backdate the owner's error rows
+    // beyond the 15-minute window) + simulate in-memory expiry.
+    await db.update(schema.modelUsageLogs)
+      .set({ createdAt: new Date(Date.now() - 16 * 60_000) })
+      .where(and(eq(schema.modelUsageLogs.userId, budgetedUser), eq(schema.modelUsageLogs.model, "gpt-4.1-mini"), eq(schema.modelUsageLogs.status, "error")));
+    providers.resetCircuitBreaker(budgetedUser, "gpt-4.1-mini");
+    const recovered = await providers.selectEligibleModels(budgetedUser, "openai", 5);
+    assert.ok(recovered.candidates.some((c) => c.id === "gpt-4.1-mini"), "model eligible again after cooldown expiry");
+  });
+
+  it("Gemini thoughtSignature is captured from responses and echoed on the next turn", async () => {
+    requests.length = 0;
+    scenario = () => jsonRes({
+      candidates: [{ content: { parts: [
+        { functionCall: { name: "list_files", args: {} }, thoughtSignature: "sig-abc-123" },
+      ] } }],
+      usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 6 },
+    });
+    const first = await providers.invokeModel(otherUser, null, model("gemini-3.5-flash-lite"), [SYS, USR] as never, AGENT_TOOL_DEFINITIONS);
+    assert.equal(first.toolCalls.length, 1);
+    assert.equal(first.toolCalls[0].thoughtSignature, "sig-abc-123");
+    scenario = () => jsonRes({ candidates: [{ content: { parts: [{ text: "done" }] } }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2 } });
+    const turn2 = [SYS, USR,
+      { role: "assistant", content: "", toolCalls: [{ id: first.toolCalls[0].id, name: "list_files", arguments: {}, thoughtSignature: "sig-abc-123" }] },
+      { role: "tool", toolCallId: first.toolCalls[0].id, toolName: "list_files", content: "src/App.tsx" }] as Msg[];
+    await providers.invokeModel(otherUser, null, model("gemini-3.5-flash-lite"), turn2 as never, AGENT_TOOL_DEFINITIONS);
+    const contents = lastReq().body.contents as Array<Record<string, unknown>>;
+    const modelPart = contents.flatMap((c) => (c.parts as Array<Record<string, unknown>>)).find((p) => p.functionCall) as Record<string, unknown>;
+    assert.equal(modelPart.thoughtSignature, "sig-abc-123");
+  });
+
+  it("engine BUILD with every provider hard-failing reports classified summary and changes no files", async () => {
+    const [proj] = await db.insert(schema.projects).values({ userId: otherUser, name: "Bakery Site", description: "A bakery website" }).returning({ id: schema.projects.id });
+    const events: Array<{ type: string; message: string }> = [];
+    scenario = (req) => {
+      if (req.url.includes("mock-openai")) return openAiCredits();
+      if (req.url.includes("mock-anthropic")) return anthropicCredits();
+      if (req.url.includes("mock-gemini")) return gemini404();
+      if (req.url.includes("mock-deepseek")) return deepseek402();
+      throw new Error(`unexpected mock url ${req.url}`);
+    };
+    try {
+      const result = await engine.runAgentSession({
+        userId: otherUser, projectId: proj.id, prompt: "Build a bakery website with a menu",
+        mode: "build", preference: "auto",
+        onEvent: (e: { type: string; message: string }) => { events.push(e); },
+      });
+      assert.equal(result.changedPaths.length, 0);
+      assert.match(result.message, /All configured external providers failed/);
+      assert.match(result.message, /insufficient credits — add credits to the provider account or select another model/);
+      assert.match(result.message, /model unavailable for this account/);
+      assert.ok(events.some((e) => e.type === "error"), "error event emitted for all-failed build");
+      assert.ok(
+        events.filter((e) => e.type === "fallback").every((e) => !e.message.includes("platform.openai") && !e.message.includes("credit balance is too low")),
+        "UI feed carries classifications, not raw provider bodies",
+      );
+    } finally {
+      await db.delete(schema.projects).where(eq(schema.projects.id, proj.id)).catch(() => undefined);
+    }
   });
 });
