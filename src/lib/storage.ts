@@ -139,10 +139,14 @@ export function getArtifactStorage(): ArtifactStorage {
     return new SupabaseArtifactStorage(supabaseUrl, serviceRoleKey, process.env.SUPABASE_STORAGE_BUCKET || "nexly-previews");
   }
   if (process.env.NODE_ENV === "production") {
-    throw new Error(
+    // Status-carrying plain Error (storage stays dependency-free; the API
+    // layer reads `.status` for its message/status mapping).
+    const configError = new Error(
       "Persistent preview storage is not configured for production. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY " +
         "(Supabase project nexly-platform; see README \"Persistent storage\"). Refusing to store previews on ephemeral serverless disk."
-    );
+    ) as Error & { status: number };
+    configError.status = 503;
+    throw configError;
   }
   const rootDir = process.env.NEXLY_STORAGE_DIR || path.join(process.cwd(), ".nexly-storage");
   return new LocalArtifactStorage(rootDir);
