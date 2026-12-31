@@ -415,6 +415,1274 @@ create policy "${table}_owner_write" on public.${table} for all using (auth.uid(
 `;
 }
 
+// ---------------------------------------------------------------------------
+// Dedicated application generators (built-in, deterministic).
+//
+// The generic workspace scaffold above is a dashboard/record manager. When a
+// user asks to create a specific kind of app ("create a calculator website"),
+// patchProjectFiles/generateProjectFiles route here instead so the result is
+// an app that actually matches the request. These generators are honest
+// built-in templates for common app types — they are NOT unrestricted AI
+// generation, and the agent says so when a request matches none of them.
+// All scaffold-time interpolation uses escapeHtml()/JSON.stringify(); the
+// generated code never references scaffold-only helpers at runtime.
+// ---------------------------------------------------------------------------
+
+export type AppKind = "calculator" | "landing-page" | "portfolio" | "todo" | "dashboard" | "crud" | "form";
+
+export const APP_KIND_LABELS: Record<Exclude<AppKind, "dashboard">, string> = {
+  calculator: "Calculator",
+  "landing-page": "Landing page",
+  portfolio: "Portfolio",
+  todo: "To-do list",
+  crud: "CRUD records",
+  form: "Form",
+};
+
+export function detectAppKind(text: string): AppKind | null {
+  const lower = text.toLowerCase();
+  if (/\bcalculator\b|\bcalc app\b|arithmetic/i.test(lower)) return "calculator";
+  if (/portfolio/i.test(lower)) return "portfolio";
+  if (/landing page|marketing (page|site|website)|product landing|waitlist/i.test(lower)) return "landing-page";
+  if (/\btodo\b|to-do|task (list|manager|tracker|app)|checklist app|things to do/i.test(lower)) return "todo";
+  if (/\bcrud\b|expense tracker|budget tracker|inventory (manager|tracker|app|system)|record (manager|tracker)|manage (customers|products|inventory|employees|students|records|orders)\b/i.test(lower)) return "crud";
+  if (/dashboard|admin panel|analytics (dashboard|panel)/i.test(lower)) return "dashboard";
+  if (/\bform\b|survey|questionnaire|registration page|sign-?up form|contact form|feedback form|application form/i.test(lower)) return "form";
+  return null;
+}
+
+export function detectCreationRequest(prompt: string): Exclude<AppKind, "dashboard"> | null {
+  const kind = detectAppKind(prompt);
+  if (!kind || kind === "dashboard") return null;
+  const lower = prompt.toLowerCase().trim();
+  // "add a calculator feature/widget" is an edit request, not app creation.
+  if (/\b(add|attach|insert|include)\b[^.]{0,40}\b(feature|widget|section|panel|module)\b/.test(lower)) return null;
+  if (/\b(create|build|make|generate|design|develop|convert|replace)\b/.test(lower)) return kind;
+  // Edit requests ("update my calculator app") must never trigger replacement.
+  if (/\b(update|fix|change|modify|edit|improve|restyle|redesign|refresh|tweak|adjust|remove|delete)\b/.test(lower)) return null;
+  if (/^(a|an|the)?\s*(simple\s+|new\s+)?(calculator|landing|portfolio|todo|to-do|crud|form)\b/.test(lower)) return kind;
+  if (/\b(website|web app|webapp|site|app|page|tool)\b/.test(lower)) return kind;
+  return null;
+}
+
+const KIND_BASE_CSS = `* { box-sizing: border-box; }
+body { margin: 0; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; background: #f6f7fb; color: #171821; }
+button, input, textarea, select { font-family: inherit; }
+a { color: inherit; }
+`;
+
+const CALCULATOR_CSS = KIND_BASE_CSS + `
+.calc-shell { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: radial-gradient(1100px 560px at 15% -10%, #33477d 0%, rgba(51,71,125,0) 55%), #0d1117; }
+.calc-card { width: min(384px, 100%); background: #171c26; border: 1px solid #263043; border-radius: 20px; padding: 20px; color: #eef2f8; box-shadow: 0 24px 60px rgba(0,0,0,.45); }
+.calc-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.calc-brand { display: flex; gap: 10px; align-items: center; }
+.calc-mark { width: 36px; height: 36px; border-radius: 10px; background: #2f7d4f; color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 17px; }
+.calc-brand strong { display: block; font-size: 15px; line-height: 1.1; }
+.calc-brand small { color: #8fa3b8; font-size: 12px; }
+.calc-badge { font-size: 11px; color: #9fd8b4; border: 1px solid #274a36; background: #14241b; padding: 4px 8px; border-radius: 999px; }
+.calc-expression { min-height: 20px; text-align: right; color: #8fa3b8; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.calc-display { display: block; text-align: right; font-size: 44px; font-weight: 650; min-height: 58px; padding: 6px 2px 14px; overflow-wrap: anywhere; }
+.calc-keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.calc-key { height: 58px; border: 0; border-radius: 14px; background: #232c3b; color: #eef2f8; font-size: 20px; font-weight: 600; cursor: pointer; transition: transform .05s ease, background .15s ease; }
+.calc-key:hover { background: #2c384e; }
+.calc-key:active { transform: scale(.96); }
+.calc-op { color: #9fd8b4; }
+.calc-clear { color: #ff9d94; }
+.calc-eq { background: #2f7d4f; color: #fff; }
+.calc-eq:hover { background: #37915c; }
+.calc-hint { color: #71839a; font-size: 12px; margin: 14px 2px 0; }
+.calc-history { margin-top: 16px; border-top: 1px solid #263043; padding-top: 12px; }
+.calc-history h2 { font-size: 13px; margin: 0 0 8px; color: #aebdd0; }
+.calc-history ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.calc-history li { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; color: #c6d2e0; }
+.calc-history li strong { color: #fff; }
+.calc-clear-history { margin-top: 10px; background: none; border: 0; color: #8fa3b8; font-size: 12px; cursor: pointer; padding: 0; }
+.calc-clear-history:hover { color: #fff; }
+`;
+
+const LANDING_CSS = KIND_BASE_CSS + `
+.land-shell { --accent: #2563eb; --ink: #101828; --muted: #55607a; max-width: 1120px; margin: 0 auto; padding: 0 20px 40px; }
+.land-nav { display: flex; align-items: center; gap: 22px; padding: 18px 0; }
+.land-brand { display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 17px; text-decoration: none; margin-right: auto; }
+.land-mark { width: 30px; height: 30px; border-radius: 8px; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: 15px; }
+.land-nav nav { display: flex; gap: 18px; }
+.land-nav nav a { text-decoration: none; color: var(--muted); font-size: 14px; font-weight: 600; }
+.land-nav nav a:hover { color: var(--ink); }
+.land-btn { display: inline-block; text-decoration: none; border: 1px solid #d5dbe8; background: #fff; color: var(--ink); padding: 9px 16px; border-radius: 10px; font-size: 14px; font-weight: 650; cursor: pointer; }
+.land-btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.land-hero { text-align: center; padding: 64px 12px 48px; }
+.land-eyebrow { color: var(--accent); font-weight: 700; font-size: 13px; letter-spacing: .04em; }
+.land-hero h1 { font-size: clamp(32px, 5vw, 52px); line-height: 1.08; margin: 14px auto 16px; max-width: 820px; letter-spacing: -0.02em; }
+.land-sub { color: var(--muted); font-size: 17px; line-height: 1.55; max-width: 640px; margin: 0 auto 26px; }
+.land-ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+.land-section { padding: 40px 0; }
+.land-section h2 { font-size: 28px; margin: 0 0 6px; letter-spacing: -0.01em; }
+.land-section-sub { color: var(--muted); margin: 0 0 20px; }
+.land-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-top: 18px; }
+.land-card { position: relative; background: #fff; border: 1px solid #e2e7f0; border-radius: 16px; padding: 20px; }
+.land-card h3 { margin: 6px 0 8px; font-size: 17px; }
+.land-card p { color: var(--muted); line-height: 1.5; margin: 0; }
+.land-card ul { margin: 12px 0 0; padding-left: 18px; color: var(--muted); line-height: 1.6; }
+.land-num { color: var(--accent); font-weight: 800; font-size: 13px; }
+.land-featured { border-color: var(--accent); box-shadow: 0 12px 32px rgba(37,99,235,.14); }
+.land-pop { position: absolute; top: -11px; right: 14px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; }
+.land-price { font-size: 34px; font-weight: 800; color: var(--ink); margin: 8px 0 2px; }
+.land-price span { font-size: 14px; color: var(--muted); font-weight: 600; }
+.land-sample-note { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+.land-contact { text-align: center; }
+.land-contact p { color: var(--muted); max-width: 560px; margin: 8px auto 18px; line-height: 1.55; }
+.land-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 1px solid #e2e7f0; padding: 18px 0 4px; color: var(--muted); font-size: 13px; }
+@media (max-width: 640px) { .land-nav nav { display: none; } .land-hero { padding: 40px 4px 32px; } }
+`;
+
+const PORTFOLIO_CSS = KIND_BASE_CSS + `
+.pf-shell { --accent: #7c3aed; --ink: #14101d; --muted: #5f5872; max-width: 1020px; margin: 0 auto; padding: 0 20px 40px; }
+.pf-nav { display: flex; align-items: center; gap: 20px; padding: 18px 0; }
+.pf-brand { display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 17px; text-decoration: none; margin-right: auto; }
+.pf-mark { width: 30px; height: 30px; border-radius: 8px; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: 15px; }
+.pf-nav nav { display: flex; gap: 18px; }
+.pf-nav nav a { text-decoration: none; color: var(--muted); font-size: 14px; font-weight: 600; }
+.pf-btn { display: inline-block; text-decoration: none; border: 1px solid #ddd3f5; background: #fff; color: var(--ink); padding: 9px 16px; border-radius: 10px; font-size: 14px; font-weight: 650; cursor: pointer; }
+.pf-btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.pf-hero { padding: 56px 0 40px; }
+.pf-eyebrow { color: var(--accent); font-weight: 700; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; }
+.pf-hero h1 { font-size: clamp(34px, 6vw, 58px); margin: 10px 0 14px; letter-spacing: -0.02em; }
+.pf-lead { color: var(--muted); font-size: 18px; line-height: 1.55; max-width: 680px; margin: 0 0 18px; }
+.pf-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 24px; }
+.pf-chip { background: #efe9fd; color: #5b21b6; border-radius: 999px; padding: 5px 12px; font-size: 13px; font-weight: 650; }
+.pf-section { padding: 34px 0; }
+.pf-section h2 { font-size: 26px; margin: 0 0 16px; }
+.pf-section p { color: var(--muted); line-height: 1.6; }
+.pf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; }
+.pf-card { background: #fff; border: 1px solid #e6def7; border-radius: 16px; padding: 20px; }
+.pf-card h3 { margin: 8px 0 6px; font-size: 17px; }
+.pf-card p { margin: 0; }
+.pf-tag { color: var(--accent); font-size: 12px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; }
+.pf-skills { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 14px 0 0; padding: 0; }
+.pf-skills li { border: 1px solid #e6def7; background: #fff; border-radius: 999px; padding: 5px 12px; font-size: 13px; font-weight: 600; }
+.pf-contact form { display: grid; gap: 10px; max-width: 520px; margin-top: 14px; }
+.pf-contact input, .pf-contact textarea { border: 1px solid #ddd3f5; border-radius: 10px; padding: 11px 13px; font-size: 15px; background: #fff; width: 100%; }
+.pf-sent { background: #eafaf0; border: 1px solid #b8e6c9; color: #17663a; border-radius: 10px; padding: 12px 14px; max-width: 520px; }
+.pf-sample-note { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; }
+.pf-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 1px solid #e9e2f8; padding: 18px 0 4px; color: var(--muted); font-size: 13px; }
+@media (max-width: 640px) { .pf-nav nav { display: none; } }
+`;
+
+const TODO_CSS = KIND_BASE_CSS + `
+.todo-shell { min-height: 100vh; background: linear-gradient(180deg, #eef3ff 0%, #f6f7fb 320px); padding: 28px 16px 48px; }
+.todo-wrap { max-width: 640px; margin: 0 auto; }
+.todo-head { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+.todo-mark { width: 40px; height: 40px; border-radius: 12px; background: #2563eb; color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 18px; }
+.todo-head h1 { font-size: 24px; margin: 0; }
+.todo-head p { margin: 2px 0 0; color: #5b6b82; font-size: 14px; }
+.todo-card { background: #fff; border: 1px solid #e1e7f2; border-radius: 16px; padding: 18px; box-shadow: 0 10px 30px rgba(23,43,77,.06); }
+.todo-add { display: flex; gap: 10px; }
+.todo-add input { flex: 1; border: 1px solid #cfd8e6; border-radius: 10px; padding: 11px 13px; font-size: 15px; min-width: 0; }
+.todo-add button { background: #2563eb; color: #fff; border: 0; border-radius: 10px; padding: 0 18px; font-weight: 700; cursor: pointer; }
+.todo-filters { display: flex; gap: 8px; margin: 16px 0 6px; }
+.todo-filters button { border: 1px solid #d7dfec; background: #fff; border-radius: 999px; padding: 6px 14px; font-size: 13px; font-weight: 650; cursor: pointer; color: #42536b; }
+.todo-filters button.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+.todo-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.todo-item { display: flex; align-items: center; gap: 11px; padding: 11px 4px; border-bottom: 1px solid #edf1f7; }
+.todo-item:last-child { border-bottom: 0; }
+.todo-item input[type="checkbox"] { width: 19px; height: 19px; accent-color: #2563eb; cursor: pointer; flex: none; }
+.todo-title { flex: 1; font-size: 15px; overflow-wrap: anywhere; }
+.todo-title.done { text-decoration: line-through; color: #8a97ab; }
+.todo-delete { border: 0; background: none; color: #b3261e; font-size: 13px; font-weight: 700; cursor: pointer; padding: 4px 6px; flex: none; }
+.todo-empty { color: #71839a; text-align: center; padding: 22px 0 10px; font-size: 14px; }
+.todo-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; color: #5b6b82; font-size: 13px; }
+.todo-clear { border: 0; background: none; color: #2563eb; font-weight: 700; cursor: pointer; font-size: 13px; }
+`;
+
+const CRUD_CSS = KIND_BASE_CSS + `
+.crud-shell { min-height: 100vh; background: #f4f6fa; padding: 26px 16px 44px; }
+.crud-wrap { max-width: 1060px; margin: 0 auto; }
+.crud-head { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+.crud-mark { width: 40px; height: 40px; border-radius: 12px; background: #0f766e; color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 18px; }
+.crud-head h1 { font-size: 23px; margin: 0; }
+.crud-head p { margin: 2px 0 0; color: #5b6b82; font-size: 14px; }
+.crud-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.crud-stat { background: #fff; border: 1px solid #e1e7f2; border-radius: 14px; padding: 14px 16px; }
+.crud-stat span { display: block; color: #71839a; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
+.crud-stat strong { font-size: 24px; }
+.crud-card { background: #fff; border: 1px solid #e1e7f2; border-radius: 16px; padding: 18px; box-shadow: 0 10px 30px rgba(23,43,77,.05); }
+.crud-toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.crud-toolbar input, .crud-toolbar select { border: 1px solid #cfd8e6; border-radius: 10px; padding: 10px 12px; font-size: 14px; background: #fff; }
+.crud-toolbar input { flex: 1; min-width: 180px; }
+.crud-table-wrap { overflow-x: auto; }
+.crud-table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 640px; }
+.crud-table th { text-align: left; color: #71839a; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; padding: 8px 10px; border-bottom: 1px solid #e6ecf4; }
+.crud-table td { padding: 11px 10px; border-bottom: 1px solid #eef2f8; vertical-align: top; }
+.crud-status { border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 700; background: #e7f6ee; color: #17663a; }
+.crud-status.completed { background: #e8edf5; color: #55607a; }
+.crud-actions button { border: 1px solid #d7dfec; background: #fff; border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 650; cursor: pointer; margin-right: 6px; }
+.crud-actions .danger { color: #b3261e; border-color: #f0c9c6; }
+.crud-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 18px; border-top: 1px solid #edf1f7; padding-top: 16px; }
+.crud-form label { display: grid; gap: 5px; font-size: 13px; font-weight: 650; color: #42536b; }
+.crud-form input, .crud-form select, .crud-form textarea { border: 1px solid #cfd8e6; border-radius: 10px; padding: 10px 12px; font-size: 14px; width: 100%; }
+.crud-form .wide { grid-column: 1 / -1; }
+.crud-form-buttons { display: flex; gap: 10px; align-items: end; }
+.crud-btn { background: #0f766e; color: #fff; border: 0; border-radius: 10px; padding: 11px 18px; font-weight: 700; cursor: pointer; }
+.crud-btn-ghost { background: #fff; color: #42536b; border: 1px solid #d7dfec; }
+.crud-empty { color: #71839a; text-align: center; padding: 20px 0 6px; }
+.crud-sample-note { color: #71839a; font-size: 13px; margin: 0 0 12px; }
+`;
+
+const FORM_CSS = KIND_BASE_CSS + `
+.form-shell { min-height: 100vh; background: linear-gradient(180deg, #fdf3ec 0%, #f6f7fb 340px); padding: 28px 16px 48px; }
+.form-wrap { max-width: 680px; margin: 0 auto; }
+.form-head { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+.form-mark { width: 40px; height: 40px; border-radius: 12px; background: #c2410c; color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 18px; }
+.form-head h1 { font-size: 24px; margin: 0; }
+.form-head p { margin: 2px 0 0; color: #6b5b52; font-size: 14px; }
+.form-card { background: #fff; border: 1px solid #f0e2d8; border-radius: 16px; padding: 20px; box-shadow: 0 10px 30px rgba(90,50,20,.06); }
+.form-grid { display: grid; gap: 14px; }
+.form-field label { display: block; font-size: 13px; font-weight: 700; color: #5b4a3f; margin-bottom: 6px; }
+.form-field input, .form-field select, .form-field textarea { width: 100%; border: 1px solid #e3d3c6; border-radius: 10px; padding: 11px 13px; font-size: 15px; background: #fff; }
+.form-error { color: #b3261e; font-size: 13px; margin-top: 5px; }
+.form-submit { background: #c2410c; color: #fff; border: 0; border-radius: 10px; padding: 12px 20px; font-weight: 700; font-size: 15px; cursor: pointer; }
+.form-success { background: #eafaf0; border: 1px solid #b8e6c9; color: #17663a; border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; font-size: 14px; }
+.form-list { margin-top: 22px; }
+.form-list h2 { font-size: 17px; margin: 0 0 10px; }
+.form-submission { display: flex; gap: 10px; align-items: flex-start; background: #fff; border: 1px solid #f0e2d8; border-radius: 12px; padding: 12px 14px; margin-bottom: 8px; }
+.form-submission-main { flex: 1; min-width: 0; }
+.form-submission strong { display: block; }
+.form-submission p { margin: 3px 0 0; color: #6b5b52; font-size: 13px; overflow-wrap: anywhere; }
+.form-submission button { border: 0; background: none; color: #b3261e; font-weight: 700; font-size: 12px; cursor: pointer; flex: none; }
+.form-empty { color: #8a7a6e; font-size: 14px; }
+`;
+
+const NX_PRICING_CSS = `
+.nx-pricing { padding: 36px 0; }
+.nx-pricing h2 { font-size: 26px; margin: 0 0 16px; }
+.nx-pricing-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.nx-pricing-card { background: #fff; border: 1px solid #e2e7f0; border-radius: 14px; padding: 18px; }
+.nx-pricing-card.featured { border-color: #2563eb; box-shadow: 0 10px 26px rgba(37,99,235,.12); }
+.nx-pricing-card h3 { margin: 0 0 6px; }
+.nx-pricing-card p { color: #55607a; margin: 4px 0; }
+.nx-price { font-size: 30px; font-weight: 800; color: #101828; }
+.nx-price span { font-size: 13px; color: #55607a; font-weight: 600; }
+.nx-sample-note { color: #71839a; font-size: 12.5px; margin-top: 10px; }
+`;
+
+const PRICING_SECTION_JSX = `<section id="pricing" className="nx-pricing"><h2>Pricing</h2><div className="nx-pricing-grid"><article className="nx-pricing-card"><h3>Starter</h3><p className="nx-price">$0<span>/mo</span></p><p>For trying things out</p></article><article className="nx-pricing-card featured"><h3>Pro</h3><p className="nx-price">$12<span>/mo</span></p><p>For growing teams</p></article><article className="nx-pricing-card"><h3>Team</h3><p className="nx-price">$29<span>/mo</span></p><p>For companies</p></article></div><p className="nx-sample-note">Sample pricing — replace with your plans.</p></section>
+    `;
+
+const PRICING_SECTION_HTML = `<section id="pricing" class="nx-pricing"><h2>Pricing</h2><div class="nx-pricing-grid"><article class="nx-pricing-card"><h3>Starter</h3><p class="nx-price">$0<span>/mo</span></p><p>For trying things out</p></article><article class="nx-pricing-card featured"><h3>Pro</h3><p class="nx-price">$12<span>/mo</span></p><p>For growing teams</p></article><article class="nx-pricing-card"><h3>Team</h3><p class="nx-price">$29<span>/mo</span></p><p>For companies</p></article></div><p class="nx-sample-note">Sample pricing — replace with your plans.</p></section>
+`;
+
+function calculatorComponent(): string {
+  return `import React, { useEffect, useRef, useState } from "react";
+import { config } from "./data";
+
+type HistoryEntry = { expression: string; result: string };
+
+const KEYS = ["C", "(", ")", "÷", "7", "8", "9", "×", "4", "5", "6", "−", "1", "2", "3", "+", "⌫", "0", ".", "="];
+
+function evaluateExpression(expression: string): string {
+  // Safe recursive-descent parser. The preview CSP has no 'unsafe-eval', so
+  // dynamic code execution would throw in a real browser — never use it here.
+  const normalized = expression.replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-").replace(/,/g, "").replace(/\\s+/g, "");
+  if (!normalized || !/^[0-9+\\-*/.()]+$/.test(normalized)) return "Error";
+  let pos = 0;
+  const peek = () => normalized[pos] || "";
+  const parseNumber = (): number => {
+    const start = pos;
+    let dots = 0;
+    while (pos < normalized.length && /[0-9.]/.test(normalized[pos])) {
+      if (normalized[pos] === ".") dots += 1;
+      pos += 1;
+    }
+    if (pos === start || dots > 1) throw new Error("bad number");
+    const value = Number(normalized.slice(start, pos));
+    if (!Number.isFinite(value)) throw new Error("bad number");
+    return value;
+  };
+  const parseFactor = (): number => {
+    if (peek() === "(") {
+      pos += 1;
+      const value = parseExpression();
+      if (peek() !== ")") throw new Error("missing closing paren");
+      pos += 1;
+      return value;
+    }
+    if (peek() === "-") { pos += 1; return -parseFactor(); }
+    if (peek() === "+") { pos += 1; return parseFactor(); }
+    return parseNumber();
+  };
+  const parseTerm = (): number => {
+    let value = parseFactor();
+    while (peek() === "*" || peek() === "/") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseFactor();
+      if (op === "*") value *= rhs;
+      else {
+        if (rhs === 0) throw new Error("divide by zero");
+        value /= rhs;
+      }
+    }
+    return value;
+  };
+  const parseExpression = (): number => {
+    let value = parseTerm();
+    while (peek() === "+" || peek() === "-") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseTerm();
+      value = op === "+" ? value + rhs : value - rhs;
+    }
+    return value;
+  };
+  try {
+    const value = parseExpression();
+    if (pos !== normalized.length || !Number.isFinite(value)) return "Error";
+    return String(Math.round(value * 10000000000) / 10000000000);
+  } catch {
+    return "Error";
+  }
+}
+
+export default function App() {
+  const [display, setDisplay] = useState("0");
+  const [expression, setExpression] = useState("");
+  const justEvaluatedRef = useRef(false);
+  const displayRef = useRef("0");
+  const [history, setHistory] = useState<HistoryEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem(config.storageKey);
+      return saved ? (JSON.parse(saved) as HistoryEntry[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try { localStorage.setItem(config.storageKey, JSON.stringify(history)); } catch { /* storage unavailable */ }
+  }, [history, config.storageKey]);
+
+  const press = (key: string) => {
+    // Compute the next display synchronously from the ref mirror so rapid
+    // key presses (including several clicks in the same tick) chain correctly.
+    const current = displayRef.current;
+    let next = current;
+    let nextEvaluated = false;
+    if (key === "C") {
+      next = "0";
+      setExpression("");
+    } else if (key === "⌫") {
+      next = current.length <= 1 || current === "Error" ? "0" : current.slice(0, -1);
+    } else if (key === "=") {
+      const result = evaluateExpression(current);
+      if (result !== "Error") {
+        setExpression(current);
+        setHistory((h) => [{ expression: current, result }, ...h].slice(0, 8));
+      }
+      next = result;
+      nextEvaluated = true;
+    } else {
+      const isDigit = /[0-9.]/.test(key);
+      if (current === "Error") next = isDigit ? key : "0";
+      else if (justEvaluatedRef.current) next = isDigit ? key : current + key;
+      else if (current === "0") next = key === "." ? "0." : isDigit ? key : key === "(" ? "(" : current + key;
+      else next = current + key;
+    }
+    displayRef.current = next;
+    justEvaluatedRef.current = nextEvaluated;
+    setDisplay(next);
+  };
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const k = event.key;
+      if (/^[0-9.]$/.test(k)) press(k);
+      else if (k === "+") press("+");
+      else if (k === "-") press("−");
+      else if (k === "*") press("×");
+      else if (k === "/") { event.preventDefault(); press("÷"); }
+      else if (k === "(" || k === ")") press(k);
+      else if (k === "Enter" || k === "=") { event.preventDefault(); press("="); }
+      else if (k === "Backspace") press("⌫");
+      else if (k === "Escape") press("C");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  return (
+    <main className="calc-shell">
+      <section className="calc-card" aria-label="Calculator">
+        <header className="calc-head">
+          <div className="calc-brand">
+            <span className="calc-mark">{config.name.charAt(0).toUpperCase() || "C"}</span>
+            <div><strong>{config.name}</strong><small>Calculator</small></div>
+          </div>
+          <span className="calc-badge">Live</span>
+        </header>
+        <div className="calc-expression">{expression || " "}</div>
+        <output className="calc-display" aria-live="polite">{display}</output>
+        <div className="calc-keys">
+          {KEYS.map((key) => (
+            <button key={key} type="button" className={"calc-key" + (key === "=" ? " calc-eq" : key === "C" ? " calc-clear" : "÷×−+".includes(key) ? " calc-op" : "")} onClick={() => press(key)} aria-label={key === "⌫" ? "Backspace" : key === "÷" ? "Divide" : key === "×" ? "Multiply" : key === "−" ? "Subtract" : key === "=" ? "Equals" : key}>{key}</button>
+          ))}
+        </div>
+        <p className="calc-hint">Keyboard works too — numbers, + - * /, Enter for equals, Esc to clear.</p>
+        {history.length > 0 && (
+          <section className="calc-history">
+            <h2>Recent calculations</h2>
+            <ul>{history.map((entry, index) => <li key={entry.expression + "-" + index}><span>{entry.expression} =</span><strong>{entry.result}</strong></li>)}</ul>
+            <button type="button" className="calc-clear-history" onClick={() => setHistory([])}>Clear history</button>
+          </section>
+        )}
+      </section>
+    </main>
+  );
+}
+`;
+}
+
+function landingComponent(): string {
+  return `import React from "react";
+import { config } from "./data";
+
+const PLANS: Array<{ name: string; price: string; note: string; features: string[]; featured?: boolean }> = [
+  { name: "Starter", price: "$0", note: "For trying things out", features: ["Core features", "Community support", "1 project"] },
+  { name: "Pro", price: "$12", note: "For growing teams", features: ["Everything in Starter", "Priority support", "Unlimited projects"], featured: true },
+  { name: "Team", price: "$29", note: "For companies", features: ["Everything in Pro", "SSO and audit logs", "Dedicated manager"] },
+];
+
+function firstSentence(text: string): string {
+  const sentence = text.split(".")[0].trim();
+  return sentence || text;
+}
+
+function featureBlurb(feature: string): string {
+  const lower = feature.charAt(0).toLowerCase() + feature.slice(1);
+  return "Everything you need for " + lower + ", built in from day one.";
+}
+
+export default function App() {
+  const year = new Date().getFullYear();
+  const contactHref = "mailto:hello@" + config.name.toLowerCase().replace(/[^a-z0-9]+/g, "") + ".example";
+  return (
+    <div className="land-shell">
+      <header className="land-nav">
+        <a className="land-brand" href="#top"><span className="land-mark">{config.name.charAt(0).toUpperCase() || "N"}</span>{config.name}</a>
+        <nav><a href="#features">Features</a><a href="#pricing">Pricing</a><a href="#contact">Contact</a></nav>
+        <a className="land-btn" href="#pricing">Get started</a>
+      </header>
+      <main id="top">
+        <section className="land-hero">
+          <p className="land-eyebrow">● Welcome to {config.name}</p>
+          <h1>{config.name} — {firstSentence(config.description)}</h1>
+          <p className="land-sub">{config.description}</p>
+          <div className="land-ctas">
+            <a className="land-btn land-btn-primary" href="#pricing">See pricing</a>
+            <a className="land-btn" href="#features">Explore features</a>
+          </div>
+        </section>
+        <section id="features" className="land-section">
+          <h2>Features</h2>
+          <div className="land-grid">
+            {config.features.map((feature, index) => (
+              <article key={feature} className="land-card">
+                <span className="land-num">0{index + 1}</span>
+                <h3>{feature}</h3>
+                <p>{featureBlurb(feature)}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+        <section id="pricing" className="land-section">
+          <h2>Pricing</h2>
+          <p className="land-section-sub">Simple plans that grow with you. Cancel anytime.</p>
+          <div className="land-grid">
+            {PLANS.map((plan) => (
+              <article key={plan.name} className={"land-card" + (plan.featured ? " land-featured" : "")}>
+                {plan.featured && <span className="land-pop">Most popular</span>}
+                <h3>{plan.name}</h3>
+                <p className="land-price">{plan.price}<span>/mo</span></p>
+                <p>{plan.note}</p>
+                <ul>{plan.features.map((f) => <li key={f}>{f}</li>)}</ul>
+              </article>
+            ))}
+          </div>
+          <p className="land-sample-note">Sample plans — replace prices and features with your own.</p>
+        </section>
+        <section id="contact" className="land-section land-contact">
+          <h2>Talk to us</h2>
+          <p>{config.description}</p>
+          <a className="land-btn land-btn-primary" href={contactHref}>Say hello</a>
+        </section>
+      </main>
+      <footer className="land-foot"><span>© {year} {config.name}</span><span>Built with NEXLY</span></footer>
+    </div>
+  );
+}
+`;
+}
+
+function portfolioComponent(): string {
+  return `import React, { useState } from "react";
+import { config, projects } from "./data";
+
+export default function App() {
+  const [sent, setSent] = useState(false);
+  const year = new Date().getFullYear();
+  return (
+    <div className="pf-shell">
+      <header className="pf-nav">
+        <a className="pf-brand" href="#top"><span className="pf-mark">{config.name.charAt(0).toUpperCase() || "P"}</span>{config.name}</a>
+        <nav><a href="#work">Work</a><a href="#about">About</a><a href="#contact">Contact</a></nav>
+        <a className="pf-btn" href="#contact">Hire me</a>
+      </header>
+      <main id="top">
+        <section className="pf-hero">
+          <p className="pf-eyebrow">Portfolio</p>
+          <h1>{config.name}</h1>
+          <p className="pf-lead">{config.description}</p>
+          <div className="pf-chips">{config.features.slice(0, 4).map((f) => <span key={f} className="pf-chip">{f}</span>)}</div>
+          <a className="pf-btn pf-btn-primary" href="#work">View my work</a>
+        </section>
+        <section id="work" className="pf-section">
+          <h2>Selected work</h2>
+          <p className="pf-sample-note">Sample projects — replace them with your work in src/data.ts.</p>
+          <div className="pf-grid">
+            {projects.map((project) => (
+              <article key={project.title} className="pf-card">
+                <span className="pf-tag">{project.tag}</span>
+                <h3>{project.title}</h3>
+                <p>{project.description}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+        <section id="about" className="pf-section">
+          <h2>About</h2>
+          <p>{config.description}</p>
+          <ul className="pf-skills">{config.features.map((f) => <li key={f}>{f}</li>)}</ul>
+        </section>
+        <section id="contact" className="pf-section pf-contact">
+          <h2>Contact</h2>
+          <p>Have a project in mind? Send a message and I will get back to you.</p>
+          {sent ? (
+            <p className="pf-sent">Thanks — your message was noted. (Demo form: nothing was sent anywhere.)</p>
+          ) : (
+            <form onSubmit={(event) => { event.preventDefault(); setSent(true); }}>
+              <input required type="text" placeholder="Your name" aria-label="Your name" />
+              <input required type="email" placeholder="Email" aria-label="Email" />
+              <textarea required placeholder="Project details" aria-label="Project details" rows={4} />
+              <button className="pf-btn pf-btn-primary" type="submit">Send message</button>
+            </form>
+          )}
+        </section>
+      </main>
+      <footer className="pf-foot"><span>© {year} {config.name}</span><span>Portfolio built with NEXLY</span></footer>
+    </div>
+  );
+}
+`;
+}
+
+function kindReadme(input: { name: string; description: string; stack: SupportedStack }, kind: Exclude<AppKind, "dashboard">, spec: SpecObject): string {
+  const stackLine = input.stack === "html" ? "Open index.html in a browser" : input.stack === "next" ? "npm install && npm run dev" : "npm install && npm run dev";
+  return "# " + input.name + "\n\n" + input.description + "\n\nA " + APP_KIND_LABELS[kind] + " app generated by the NEXLY built-in generator (" + input.stack.toUpperCase() + " stack).\n\n## Features\n\n" + spec.coreFeatures.map((f) => "- " + f).join("\n") + "\n\n## Development\n\n" + stackLine + "\n\n## Database\n\nA Supabase/PostgreSQL migration with Row Level Security is included at supabase/schema.sql.\n";
+}
+
+const KIND_PORTFOLIO_PROJECTS = [
+  { title: "Flagship project", description: "The headline build — end to end, from first sketch to shipped product.", tag: "Featured" },
+  { title: "Client dashboard", description: "A data-rich interface that turns raw numbers into daily decisions.", tag: "Product" },
+  { title: "Brand & web experience", description: "Identity, site, and launch pages designed as one coherent story.", tag: "Design" },
+  { title: "Mobile-first product", description: "Built for small screens first, then scaled up gracefully.", tag: "Mobile" },
+];
+
+const KIND_TODO_SEEDS = [
+  { id: "seed-1", title: "Add your first task above", done: false },
+  { id: "seed-2", title: "Try completing a task — tick its checkbox", done: false },
+  { id: "seed-3", title: "This one is already done (example)", done: true },
+];
+
+function kindDataContent(kind: Exclude<AppKind, "dashboard">, input: { name: string; description: string }, slug: string, spec: SpecObject): string {
+  const base: Record<string, unknown> = {
+    name: input.name,
+    description: input.description,
+    kind,
+    storageKey: "nexly:" + slug + ":" + kind,
+    features: spec.coreFeatures,
+  };
+  if (kind === "calculator" || kind === "landing-page") {
+    return "export const config = " + JSON.stringify(base, null, 2) + ";\n";
+  }
+  if (kind === "portfolio") {
+    const projects = KIND_PORTFOLIO_PROJECTS;
+    return "export const config = " + JSON.stringify(base, null, 2) + ";\n\nexport const projects = " + JSON.stringify(projects, null, 2) + ";\n";
+  }
+  if (kind === "todo") {
+    const initialTasks = KIND_TODO_SEEDS;
+    return "export type TodoTask = { id: string; title: string; done: boolean };\n\nexport const config = " + JSON.stringify(base, null, 2) + ";\n\nexport const initialTasks: TodoTask[] = " + JSON.stringify(initialTasks, null, 2) + ";\n";
+  }
+  if (kind === "crud") {
+    return "export type CrudRecord = {\n  id: string;\n  title: string;\n  category: string;\n  status: string;\n  value: number;\n  description: string;\n  createdAt: string;\n};\n\nexport const config = " + JSON.stringify(base, null, 2) + ";\n\nexport const initialRecords: CrudRecord[] = " + JSON.stringify(generateSeedItems(spec), null, 2) + ";\n";
+  }
+  base.topics = ["General question", "Support", "Sales", "Feedback"];
+  return "export const config = " + JSON.stringify(base, null, 2) + ";\n";
+}
+
+const KIND_COMPONENT_BUILDERS: Record<Exclude<AppKind, "dashboard">, () => string> = {
+  calculator: calculatorComponent,
+  "landing-page": landingComponent,
+  portfolio: portfolioComponent,
+  todo: todoComponent,
+  crud: crudComponent,
+  form: formComponent,
+};
+
+const KIND_CSS: Record<Exclude<AppKind, "dashboard">, string> = {
+  calculator: CALCULATOR_CSS,
+  "landing-page": LANDING_CSS,
+  portfolio: PORTFOLIO_CSS,
+  todo: TODO_CSS,
+  crud: CRUD_CSS,
+  form: FORM_CSS,
+};
+
+function todoComponent(): string {
+  return `import React, { useEffect, useMemo, useState } from "react";
+import { config, initialTasks, type TodoTask } from "./data";
+
+type Filter = "all" | "active" | "done";
+
+export default function App() {
+  const [tasks, setTasks] = useState<TodoTask[]>(() => {
+    try {
+      const saved = localStorage.getItem(config.storageKey);
+      return saved ? (JSON.parse(saved) as TodoTask[]) : initialTasks;
+    } catch {
+      return initialTasks;
+    }
+  });
+  const [draft, setDraft] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
+
+  useEffect(() => {
+    try { localStorage.setItem(config.storageKey, JSON.stringify(tasks)); } catch { /* storage unavailable */ }
+  }, [tasks, config.storageKey]);
+
+  const visible = useMemo(() => tasks.filter((t) => (filter === "all" ? true : filter === "active" ? !t.done : t.done)), [tasks, filter]);
+  const remaining = tasks.filter((t) => !t.done).length;
+  const doneCount = tasks.length - remaining;
+
+  const addTask = (event: React.FormEvent) => {
+    event.preventDefault();
+    const title = draft.trim();
+    if (!title) return;
+    setTasks((current) => [{ id: "todo-" + Date.now(), title, done: false }, ...current]);
+    setDraft("");
+  };
+  const toggle = (id: string) => setTasks((current) => current.map((t) => (t.id === id ? { ...t, done: !t.done } : t)));
+  const remove = (id: string) => setTasks((current) => current.filter((t) => t.id !== id));
+
+  return (
+    <main className="todo-shell">
+      <div className="todo-wrap">
+        <header className="todo-head">
+          <span className="todo-mark">{config.name.charAt(0).toUpperCase() || "T"}</span>
+          <div><h1>{config.name}</h1><p>{remaining} {remaining === 1 ? "task" : "tasks"} left</p></div>
+        </header>
+        <section className="todo-card">
+          <form className="todo-add" onSubmit={addTask}>
+            <input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="What needs doing?" aria-label="New task" />
+            <button type="submit">Add task</button>
+          </form>
+          <div className="todo-filters">
+            {(["all", "active", "done"] as Filter[]).map((f) => (
+              <button key={f} type="button" className={filter === f ? "active" : ""} onClick={() => setFilter(f)}>{f === "all" ? "All" : f === "active" ? "Active" : "Completed"}</button>
+            ))}
+          </div>
+          {visible.length === 0 ? (
+            <p className="todo-empty">{filter === "done" ? "Nothing completed yet." : "No tasks here. Add one above."}</p>
+          ) : (
+            <ul className="todo-list">
+              {visible.map((task) => (
+                <li key={task.id} className="todo-item">
+                  <input type="checkbox" checked={task.done} onChange={() => toggle(task.id)} aria-label={"Mark task: " + task.title} />
+                  <span className={"todo-title" + (task.done ? " done" : "")}>{task.title}</span>
+                  <button type="button" className="todo-delete" onClick={() => remove(task.id)} aria-label={"Delete task: " + task.title}>Delete</button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="todo-foot">
+            <span>{remaining} remaining · {doneCount} completed</span>
+            {doneCount > 0 && <button type="button" className="todo-clear" onClick={() => setTasks((c) => c.filter((t) => !t.done))}>Clear completed</button>}
+          </div>
+        </section>
+      </div>
+    </main>
+  );
+}
+`;
+}
+
+function crudComponent(): string {
+  return `import React, { useEffect, useMemo, useState } from "react";
+import { config, initialRecords, type CrudRecord } from "./data";
+
+const STATUSES = ["Active", "Completed", "On Hold"];
+
+export default function App() {
+  const [records, setRecords] = useState<CrudRecord[]>(() => {
+    try {
+      const saved = localStorage.getItem(config.storageKey);
+      return saved ? (JSON.parse(saved) as CrudRecord[]) : initialRecords;
+    } catch {
+      return initialRecords;
+    }
+  });
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("All");
+  const [form, setForm] = useState({ title: "", category: "General", status: "Active", value: "", description: "" });
+  const [editingId, setEditingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try { localStorage.setItem(config.storageKey, JSON.stringify(records)); } catch { /* storage unavailable */ }
+  }, [records, config.storageKey]);
+
+  const visible = useMemo(() => records.filter((r) => (statusFilter === "All" || r.status === statusFilter) && (r.title + " " + r.description + " " + r.category).toLowerCase().includes(query.toLowerCase())), [records, query, statusFilter]);
+  const totalValue = records.reduce((sum, r) => sum + Number(r.value || 0), 0);
+  const activeCount = records.filter((r) => r.status === "Active").length;
+
+  const resetForm = () => { setForm({ title: "", category: "General", status: "Active", value: "", description: "" }); setEditingId(null); };
+  const save = (event: React.FormEvent) => {
+    event.preventDefault();
+    const title = form.title.trim();
+    if (!title) return;
+    const value = Number(form.value) || 0;
+    if (editingId) {
+      setRecords((c) => c.map((r) => (r.id === editingId ? { ...r, title, category: form.category, status: form.status, value, description: form.description.trim() } : r)));
+    } else {
+      setRecords((c) => [{ id: "rec-" + Date.now(), title, category: form.category, status: form.status, value, description: form.description.trim(), createdAt: new Date().toISOString().slice(0, 10) }, ...c]);
+    }
+    resetForm();
+  };
+  const startEdit = (record: CrudRecord) => { setEditingId(record.id); setForm({ title: record.title, category: record.category, status: record.status, value: String(record.value), description: record.description }); };
+  const toggleStatus = (id: string) => setRecords((c) => c.map((r) => (r.id === id ? { ...r, status: r.status === "Active" ? "Completed" : "Active" } : r)));
+
+  return (
+    <main className="crud-shell">
+      <div className="crud-wrap">
+        <header className="crud-head">
+          <span className="crud-mark">{config.name.charAt(0).toUpperCase() || "R"}</span>
+          <div><h1>{config.name}</h1><p>{config.description}</p></div>
+        </header>
+        <section className="crud-stats">
+          <div className="crud-stat"><span>Total records</span><strong>{records.length}</strong></div>
+          <div className="crud-stat"><span>Active</span><strong>{activeCount}</strong></div>
+          <div className="crud-stat"><span>Total value</span><strong>{"$" + totalValue.toLocaleString()}</strong></div>
+        </section>
+        <section className="crud-card">
+          <p className="crud-sample-note">Sample records below — placeholders showing the layout. Edit or delete them.</p>
+          <div className="crud-toolbar">
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search records..." aria-label="Search records" />
+            <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} aria-label="Filter by status">
+              <option>All</option>
+              {STATUSES.map((s) => <option key={s}>{s}</option>)}
+            </select>
+          </div>
+          {visible.length === 0 ? (
+            <p className="crud-empty">No records match. Add one below.</p>
+          ) : (
+            <div className="crud-table-wrap">
+              <table className="crud-table">
+                <thead><tr><th>Title</th><th>Category</th><th>Status</th><th>Value</th><th>Created</th><th>Actions</th></tr></thead>
+                <tbody>
+                  {visible.map((r) => (
+                    <tr key={r.id}>
+                      <td><strong>{r.title}</strong>{r.description && <div style={{ color: "#71839a", fontSize: 12 }}>{r.description}</div>}</td>
+                      <td>{r.category}</td>
+                      <td><span className={"crud-status" + (r.status === "Completed" ? " completed" : "")}>{r.status}</span></td>
+                      <td>{"$" + Number(r.value || 0).toLocaleString()}</td>
+                      <td>{r.createdAt}</td>
+                      <td className="crud-actions">
+                        <button type="button" onClick={() => startEdit(r)}>Edit</button>
+                        <button type="button" onClick={() => toggleStatus(r.id)}>{r.status === "Active" ? "Complete" : "Reopen"}</button>
+                        <button type="button" className="danger" onClick={() => setRecords((c) => c.filter((x) => x.id !== r.id))}>Delete</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <form className="crud-form" onSubmit={save}>
+            <h2 style={{ margin: 0, fontSize: 17 }} className="wide">{editingId ? "Edit record" : "Add a record"}</h2>
+            <label>Title<input required value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder="Record title" /></label>
+            <label>Category<input value={form.category} onChange={(event) => setForm({ ...form, category: event.target.value })} /></label>
+            <label>Status<select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })}>{STATUSES.map((s) => <option key={s}>{s}</option>)}</select></label>
+            <label>Value ($)<input type="number" min="0" step="any" value={form.value} onChange={(event) => setForm({ ...form, value: event.target.value })} /></label>
+            <label className="wide">Description<textarea rows={2} value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label>
+            <div className="crud-form-buttons wide">
+              <button type="submit" className="crud-btn">{editingId ? "Save changes" : "Add record"}</button>
+              {editingId && <button type="button" className="crud-btn crud-btn-ghost" onClick={resetForm}>Cancel</button>}
+            </div>
+          </form>
+        </section>
+      </div>
+    </main>
+  );
+}
+`;
+}
+
+function formComponent(): string {
+  return `import React, { useEffect, useState } from "react";
+import { config } from "./data";
+
+type Submission = { id: string; name: string; email: string; topic: string; message: string; createdAt: string };
+
+export default function App() {
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [topic, setTopic] = useState(config.topics[0] || "General question");
+  const [message, setMessage] = useState("");
+  const [errors, setErrors] = useState<{ name?: string; email?: string; message?: string }>({});
+  const [sent, setSent] = useState(false);
+  const [submissions, setSubmissions] = useState<Submission[]>(() => {
+    try {
+      const saved = localStorage.getItem(config.storageKey);
+      return saved ? (JSON.parse(saved) as Submission[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try { localStorage.setItem(config.storageKey, JSON.stringify(submissions)); } catch { /* storage unavailable */ }
+  }, [submissions, config.storageKey]);
+
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    const next: { name?: string; email?: string; message?: string } = {};
+    if (name.trim().length < 2) next.name = "Please enter your name.";
+    if (!/^\\S+@\\S+\\.\\S+$/.test(email.trim())) next.email = "Please enter a valid email address.";
+    if (message.trim().length < 10) next.message = "Please add a few more details (at least 10 characters).";
+    setErrors(next);
+    if (Object.keys(next).length > 0) { setSent(false); return; }
+    setSubmissions((current) => [{ id: "sub-" + Date.now(), name: name.trim(), email: email.trim(), topic, message: message.trim(), createdAt: new Date().toISOString().slice(0, 10) }, ...current]);
+    setName(""); setEmail(""); setMessage(""); setSent(true);
+  };
+
+  return (
+    <main className="form-shell">
+      <div className="form-wrap">
+        <header className="form-head">
+          <span className="form-mark">{config.name.charAt(0).toUpperCase() || "F"}</span>
+          <div><h1>{config.name}</h1><p>{config.description}</p></div>
+        </header>
+        <section className="form-card">
+          {sent && <p className="form-success">Thanks — noted. (Demo form: messages are saved only in this browser.)</p>}
+          <form className="form-grid" onSubmit={submit} noValidate>
+            <div className="form-field">
+              <label htmlFor="f-name">Your name</label>
+              <input id="f-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Jane Cooper" />
+              {errors.name && <p className="form-error">{errors.name}</p>}
+            </div>
+            <div className="form-field">
+              <label htmlFor="f-email">Email</label>
+              <input id="f-email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="jane@example.com" />
+              {errors.email && <p className="form-error">{errors.email}</p>}
+            </div>
+            <div className="form-field">
+              <label htmlFor="f-topic">Topic</label>
+              <select id="f-topic" value={topic} onChange={(event) => setTopic(event.target.value)}>
+                {config.topics.map((t) => <option key={t}>{t}</option>)}
+              </select>
+            </div>
+            <div className="form-field">
+              <label htmlFor="f-message">Message</label>
+              <textarea id="f-message" rows={4} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="How can we help?" />
+              {errors.message && <p className="form-error">{errors.message}</p>}
+            </div>
+            <div><button type="submit" className="form-submit">Send message</button></div>
+          </form>
+          <section className="form-list">
+            <h2>Received messages ({submissions.length})</h2>
+            {submissions.length === 0 ? (
+              <p className="form-empty">No messages yet — send the first one above.</p>
+            ) : (
+              submissions.map((s) => (
+                <article key={s.id} className="form-submission">
+                  <div className="form-submission-main">
+                    <strong>{s.name}</strong>
+                    <p>{s.email} · {s.topic} · {s.createdAt}</p>
+                    <p>{s.message}</p>
+                  </div>
+                  <button type="button" onClick={() => setSubmissions((c) => c.filter((x) => x.id !== s.id))}>Delete</button>
+                </article>
+              ))
+            )}
+          </section>
+        </section>
+      </div>
+    </main>
+  );
+}
+`;
+}
+
+const HTML_CALC_EVALUATOR = `function evaluateExpression(expr) {
+  const normalized = expr.replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-").replace(/,/g, "").replace(/\\s+/g, "");
+  if (!normalized || !/^[0-9+\\-*/.()]+$/.test(normalized)) return "Error";
+  let pos = 0;
+  const peek = () => normalized[pos] || "";
+  const parseNumber = () => {
+    const start = pos;
+    let dots = 0;
+    while (pos < normalized.length && /[0-9.]/.test(normalized[pos])) {
+      if (normalized[pos] === ".") dots += 1;
+      pos += 1;
+    }
+    if (pos === start || dots > 1) throw new Error("bad number");
+    const value = Number(normalized.slice(start, pos));
+    if (!Number.isFinite(value)) throw new Error("bad number");
+    return value;
+  };
+  const parseFactor = () => {
+    if (peek() === "(") {
+      pos += 1;
+      const value = parseExpression();
+      if (peek() !== ")") throw new Error("missing closing paren");
+      pos += 1;
+      return value;
+    }
+    if (peek() === "-") { pos += 1; return -parseFactor(); }
+    if (peek() === "+") { pos += 1; return parseFactor(); }
+    return parseNumber();
+  };
+  const parseTerm = () => {
+    let value = parseFactor();
+    while (peek() === "*" || peek() === "/") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseFactor();
+      if (op === "*") value *= rhs;
+      else {
+        if (rhs === 0) throw new Error("divide by zero");
+        value /= rhs;
+      }
+    }
+    return value;
+  };
+  const parseExpression = () => {
+    let value = parseTerm();
+    while (peek() === "+" || peek() === "-") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseTerm();
+      value = op === "+" ? value + rhs : value - rhs;
+    }
+    return value;
+  };
+  try {
+    const value = parseExpression();
+    if (pos !== normalized.length || !Number.isFinite(value)) return "Error";
+    return String(Math.round(value * 10000000000) / 10000000000);
+  } catch {
+    return "Error";
+  }
+}
+`;
+
+const HTML_ESC_JS = "const esc = (text) => String(text).replace(/[&<>\"']/g, (ch) => ({ \"&\": \"&amp;\", \"<\": \"&lt;\", \">\": \"&gt;\", '\"': \"&quot;\", \"'\": \"&#39;\" }[ch]));\n";
+
+function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: string; description: string }, slug: string, spec: SpecObject): { html: string; js: string } {
+  const name = escapeHtml(input.name);
+  const desc = escapeHtml(input.description);
+  const head = (title: string) => "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/><title>" + escapeHtml(title) + "</title><link rel=\"stylesheet\" href=\"styles.css\"/></head><body>";
+  const foot = "<script src=\"app.js\"></script></body></html>";
+  const storageKey = JSON.stringify("nexly:" + slug + ":" + kind);
+
+  if (kind === "calculator") {
+    const html = head(input.name) +
+      "<main class=\"calc-shell\"><section class=\"calc-card\" aria-label=\"Calculator\">" +
+      "<header class=\"calc-head\"><div class=\"calc-brand\"><span class=\"calc-mark\" id=\"calc-mark\">C</span><div><strong id=\"calc-name\"></strong><small>Calculator</small></div></div><span class=\"calc-badge\">Live</span></header>" +
+      "<div class=\"calc-expression\" id=\"calc-expression\">&nbsp;</div>" +
+      "<output class=\"calc-display\" id=\"calc-display\" aria-live=\"polite\">0</output>" +
+      "<div class=\"calc-keys\" id=\"calc-keys\"></div>" +
+      "<p class=\"calc-hint\">Keyboard works too — numbers, + - * /, Enter for equals, Esc to clear.</p>" +
+      "<section class=\"calc-history\" id=\"calc-history-wrap\" style=\"display:none\"><h2>Recent calculations</h2><ul id=\"calc-history\"></ul><button type=\"button\" class=\"calc-clear-history\" id=\"calc-clear-history\">Clear history</button></section>" +
+      "</section></main>" + foot;
+    const js = "const STORAGE_KEY = " + storageKey + ";\n" +
+      "const APP_NAME = " + JSON.stringify(input.name) + ";\n" +
+      "const KEYS = [\"C\", \"(\", \")\", \"÷\", \"7\", \"8\", \"9\", \"×\", \"4\", \"5\", \"6\", \"−\", \"1\", \"2\", \"3\", \"+\", \"⌫\", \"0\", \".\", \"=\"];\n" +
+      "let display = \"0\";\nlet expression = \"\";\nlet justEvaluated = false;\n" +
+      "let history = [];\ntry { history = JSON.parse(localStorage.getItem(STORAGE_KEY) || \"[]\"); } catch { history = []; }\n" +
+      "const displayEl = document.getElementById(\"calc-display\");\nconst expressionEl = document.getElementById(\"calc-expression\");\n" +
+      "document.getElementById(\"calc-name\").textContent = APP_NAME;\n" +
+      "document.getElementById(\"calc-mark\").textContent = (APP_NAME.charAt(0) || \"C\").toUpperCase();\n" +
+      HTML_CALC_EVALUATOR +
+      "function renderHistory() {\n" +
+      "  const wrap = document.getElementById(\"calc-history-wrap\");\n  const list = document.getElementById(\"calc-history\");\n" +
+      "  wrap.style.display = history.length ? \"block\" : \"none\";\n" +
+      "  list.innerHTML = history.map((h) => \"<li><span>\" + esc(h.expression) + \" =</span><strong>\" + esc(h.result) + \"</strong></li>\").join(\"\");\n" +
+      "}\n" +
+      "function persistHistory() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(history)); } catch {} }\n" +
+      "function render() { displayEl.textContent = display; expressionEl.textContent = expression || \" \"; }\n" +
+      "function press(key) {\n" +
+      "  if (key === \"C\") { display = \"0\"; expression = \"\"; justEvaluated = false; render(); return; }\n" +
+      "  if (key === \"⌫\") { display = display.length <= 1 || display === \"Error\" ? \"0\" : display.slice(0, -1); justEvaluated = false; render(); return; }\n" +
+      "  if (key === \"=\") { const result = evaluateExpression(display); if (result !== \"Error\") { expression = display; history = [{ expression: display, result }].concat(history).slice(0, 8); persistHistory(); renderHistory(); } display = result; justEvaluated = true; render(); return; }\n" +
+      "  const isDigit = /[0-9.]/.test(key);\n" +
+      "  if (display === \"Error\") display = isDigit ? key : \"0\";\n" +
+      "  else if (justEvaluated) display = isDigit ? key : display + key;\n" +
+      "  else if (display === \"0\") display = key === \".\" ? \"0.\" : isDigit ? key : key === \"(\" ? \"(\" : display + key;\n" +
+      "  else display = display + key;\n" +
+      "  justEvaluated = false; render();\n" +
+      "}\n" +
+      "const keysEl = document.getElementById(\"calc-keys\");\n" +
+      "KEYS.forEach((key) => { const btn = document.createElement(\"button\"); btn.type = \"button\"; btn.textContent = key; btn.className = \"calc-key\" + (key === \"=\" ? \" calc-eq\" : key === \"C\" ? \" calc-clear\" : \"÷×−+\".includes(key) ? \" calc-op\" : \"\"); btn.onclick = () => press(key); keysEl.appendChild(btn); });\n" +
+      "document.getElementById(\"calc-clear-history\").onclick = () => { history = []; persistHistory(); renderHistory(); };\n" +
+      "window.addEventListener(\"keydown\", (event) => { const k = event.key; if (/^[0-9.]$/.test(k)) press(k); else if (k === \"+\") press(\"+\"); else if (k === \"-\") press(\"−\"); else if (k === \"*\") press(\"×\"); else if (k === \"/\") { event.preventDefault(); press(\"÷\"); } else if (k === \"(\" || k === \")\") press(k); else if (k === \"Enter\" || k === \"=\") { event.preventDefault(); press(\"=\"); } else if (k === \"Backspace\") press(\"⌫\"); else if (k === \"Escape\") press(\"C\"); });\n" +
+      "renderHistory(); render();\n" + HTML_ESC_JS;
+    return { html, js };
+  }
+
+  if (kind === "todo") {
+    const html = head(input.name) +
+      "<main class=\"todo-shell\"><div class=\"todo-wrap\">" +
+      "<header class=\"todo-head\"><span class=\"todo-mark\" id=\"todo-mark\">T</span><div><h1>" + name + "</h1><p id=\"todo-count-line\"></p></div></header>" +
+      "<section class=\"todo-card\">" +
+      "<form class=\"todo-add\" id=\"todo-form\"><input id=\"todo-input\" placeholder=\"What needs doing?\" aria-label=\"New task\"/><button type=\"submit\">Add task</button></form>" +
+      "<div class=\"todo-filters\"><button type=\"button\" data-filter=\"all\" class=\"active\">All</button><button type=\"button\" data-filter=\"active\">Active</button><button type=\"button\" data-filter=\"done\">Completed</button></div>" +
+      "<ul class=\"todo-list\" id=\"todo-list\"></ul><p class=\"todo-empty\" id=\"todo-empty\" style=\"display:none\"></p>" +
+      "<div class=\"todo-foot\"><span id=\"todo-foot-count\"></span><button type=\"button\" class=\"todo-clear\" id=\"todo-clear\" style=\"display:none\">Clear completed</button></div>" +
+      "</section></div></main>" + foot;
+    const initialTasks = KIND_TODO_SEEDS;
+    const js = "const STORAGE_KEY = " + storageKey + ";\n" +
+      "const APP_NAME = " + JSON.stringify(input.name) + ";\n" +
+      "const INITIAL_TASKS = " + JSON.stringify(initialTasks) + ";\n" +
+      "let tasks = INITIAL_TASKS;\ntry { const saved = localStorage.getItem(STORAGE_KEY); if (saved) tasks = JSON.parse(saved); } catch {}\n" +
+      "let filter = \"all\";\n" +
+      HTML_ESC_JS +
+      "document.getElementById(\"todo-mark\").textContent = (APP_NAME.charAt(0) || \"T\").toUpperCase();\n" +
+      "function persist() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)); } catch {} }\n" +
+      "function render() {\n" +
+      "  const visible = tasks.filter((t) => filter === \"all\" ? true : filter === \"active\" ? !t.done : t.done);\n" +
+      "  const remaining = tasks.filter((t) => !t.done).length;\n" +
+      "  const doneCount = tasks.length - remaining;\n" +
+      "  document.getElementById(\"todo-count-line\").textContent = remaining + (remaining === 1 ? \" task\" : \" tasks\") + \" left\";\n" +
+      "  document.getElementById(\"todo-foot-count\").textContent = remaining + \" remaining · \" + doneCount + \" completed\";\n" +
+      "  document.getElementById(\"todo-clear\").style.display = doneCount > 0 ? \"inline\" : \"none\";\n" +
+      "  const list = document.getElementById(\"todo-list\");\n" +
+      "  const empty = document.getElementById(\"todo-empty\");\n" +
+      "  empty.style.display = visible.length ? \"none\" : \"block\";\n" +
+      "  empty.textContent = filter === \"done\" ? \"Nothing completed yet.\" : \"No tasks here. Add one above.\";\n" +
+      "  list.innerHTML = visible.map((t) => \"<li class=\\\"todo-item\\\"><input type=\\\"checkbox\\\" data-toggle=\\\"\" + esc(t.id) + \"\\\"\" + (t.done ? \" checked\" : \"\") + \" aria-label=\\\"Mark task\\\"/><span class=\\\"todo-title\" + (t.done ? \" done\" : \"\") + \"\\\">\" + esc(t.title) + \"</span><button type=\\\"button\\\" class=\\\"todo-delete\\\" data-delete=\\\"\" + esc(t.id) + \"\\\">Delete</button></li>\").join(\"\");\n" +
+      "  list.querySelectorAll(\"[data-toggle]\").forEach((box) => { box.onchange = () => { const id = box.getAttribute(\"data-toggle\"); tasks = tasks.map((t) => t.id === id ? { ...t, done: !t.done } : t); persist(); render(); }; });\n" +
+      "  list.querySelectorAll(\"[data-delete]\").forEach((btn) => { btn.onclick = () => { const id = btn.getAttribute(\"data-delete\"); tasks = tasks.filter((t) => t.id !== id); persist(); render(); }; });\n" +
+      "}\n" +
+      "document.getElementById(\"todo-form\").onsubmit = (event) => { event.preventDefault(); const input = document.getElementById(\"todo-input\"); const title = input.value.trim(); if (!title) return; tasks.unshift({ id: \"todo-\" + Date.now(), title, done: false }); input.value = \"\"; persist(); render(); };\n" +
+      "document.querySelectorAll(\"[data-filter]\").forEach((btn) => { btn.onclick = () => { filter = btn.getAttribute(\"data-filter\"); document.querySelectorAll(\"[data-filter]\").forEach((b) => b.classList.toggle(\"active\", b === btn)); render(); }; });\n" +
+      "document.getElementById(\"todo-clear\").onclick = () => { tasks = tasks.filter((t) => !t.done); persist(); render(); };\n" +
+      "render();\n";
+    return { html, js };
+  }
+
+  if (kind === "crud") {
+    const html = head(input.name) +
+      "<main class=\"crud-shell\"><div class=\"crud-wrap\">" +
+      "<header class=\"crud-head\"><span class=\"crud-mark\" id=\"crud-mark\">R</span><div><h1>" + name + "</h1><p>" + desc + "</p></div></header>" +
+      "<section class=\"crud-stats\"><div class=\"crud-stat\"><span>Total records</span><strong id=\"crud-stat-total\">0</strong></div><div class=\"crud-stat\"><span>Active</span><strong id=\"crud-stat-active\">0</strong></div><div class=\"crud-stat\"><span>Total value</span><strong id=\"crud-stat-value\">$0</strong></div></section>" +
+      "<section class=\"crud-card\">" +
+      "<p class=\"crud-sample-note\">Sample records below — placeholders showing the layout. Edit or delete them.</p>" +
+      "<div class=\"crud-toolbar\"><input id=\"crud-search\" placeholder=\"Search records...\" aria-label=\"Search records\"/><select id=\"crud-filter\" aria-label=\"Filter by status\"><option>All</option><option>Active</option><option>Completed</option><option>On Hold</option></select></div>" +
+      "<div class=\"crud-table-wrap\"><table class=\"crud-table\"><thead><tr><th>Title</th><th>Category</th><th>Status</th><th>Value</th><th>Created</th><th>Actions</th></tr></thead><tbody id=\"crud-rows\"></tbody></table></div>" +
+      "<p class=\"crud-empty\" id=\"crud-empty\" style=\"display:none\">No records match. Add one below.</p>" +
+      "<form class=\"crud-form\" id=\"crud-form\"><h2 style=\"margin:0;font-size:17px\" class=\"wide\" id=\"crud-form-title\">Add a record</h2>" +
+      "<label>Title<input required name=\"title\" placeholder=\"Record title\"/></label>" +
+      "<label>Category<input name=\"category\" value=\"General\"/></label>" +
+      "<label>Status<select name=\"status\"><option>Active</option><option>Completed</option><option>On Hold</option></select></label>" +
+      "<label>Value ($)<input name=\"value\" type=\"number\" min=\"0\" step=\"any\"/></label>" +
+      "<label class=\"wide\">Description<textarea name=\"description\" rows=\"2\"></textarea></label>" +
+      "<input type=\"hidden\" name=\"id\"/>" +
+      "<div class=\"crud-form-buttons wide\"><button type=\"submit\" class=\"crud-btn\" id=\"crud-submit\">Add record</button><button type=\"button\" class=\"crud-btn crud-btn-ghost\" id=\"crud-cancel\" style=\"display:none\">Cancel</button></div>" +
+      "</form></section></div></main>" + foot;
+    const js = "const STORAGE_KEY = " + storageKey + ";\n" +
+      "const APP_NAME = " + JSON.stringify(input.name) + ";\n" +
+      "const INITIAL_RECORDS = " + JSON.stringify(generateSeedItems(spec)) + ";\n" +
+      "let records = INITIAL_RECORDS;\ntry { const saved = localStorage.getItem(STORAGE_KEY); if (saved) records = JSON.parse(saved); } catch {}\n" +
+      HTML_ESC_JS +
+      "document.getElementById(\"crud-mark\").textContent = (APP_NAME.charAt(0) || \"R\").toUpperCase();\n" +
+      "function persist() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(records)); } catch {} }\n" +
+      "function render() {\n" +
+      "  const query = document.getElementById(\"crud-search\").value.toLowerCase();\n" +
+      "  const statusFilter = document.getElementById(\"crud-filter\").value;\n" +
+      "  const visible = records.filter((r) => (statusFilter === \"All\" || r.status === statusFilter) && (r.title + \" \" + r.description + \" \" + r.category).toLowerCase().includes(query));\n" +
+      "  document.getElementById(\"crud-stat-total\").textContent = records.length;\n" +
+      "  document.getElementById(\"crud-stat-active\").textContent = records.filter((r) => r.status === \"Active\").length;\n" +
+      "  document.getElementById(\"crud-stat-value\").textContent = \"$\" + records.reduce((sum, r) => sum + Number(r.value || 0), 0).toLocaleString();\n" +
+      "  document.getElementById(\"crud-empty\").style.display = visible.length ? \"none\" : \"block\";\n" +
+      "  document.getElementById(\"crud-rows\").innerHTML = visible.map((r) => \"<tr><td><strong>\" + esc(r.title) + \"</strong>\" + (r.description ? \"<div style=\\\"color:#71839a;font-size:12px\\\">\" + esc(r.description) + \"</div>\" : \"\") + \"</td><td>\" + esc(r.category) + \"</td><td><span class=\\\"crud-status\" + (r.status === \"Completed\" ? \" completed\" : \"\") + \"\\\">\" + esc(r.status) + \"</span></td><td>$\" + Number(r.value || 0).toLocaleString() + \"</td><td>\" + esc(r.createdAt) + \"</td><td class=\\\"crud-actions\\\"><button type=\\\"button\\\" data-edit=\\\"\" + esc(r.id) + \"\\\">Edit</button><button type=\\\"button\\\" data-toggle=\\\"\" + esc(r.id) + \"\\\">\" + (r.status === \"Active\" ? \"Complete\" : \"Reopen\") + \"</button><button type=\\\"button\\\" class=\\\"danger\\\" data-delete=\\\"\" + esc(r.id) + \"\\\">Delete</button></td></tr>\").join(\"\");\n" +
+      "  document.querySelectorAll(\"[data-edit]\").forEach((btn) => { btn.onclick = () => startEdit(btn.getAttribute(\"data-edit\")); });\n" +
+      "  document.querySelectorAll(\"[data-toggle]\").forEach((btn) => { btn.onclick = () => { const id = btn.getAttribute(\"data-toggle\"); records = records.map((r) => r.id === id ? { ...r, status: r.status === \"Active\" ? \"Completed\" : \"Active\" } : r); persist(); render(); }; });\n" +
+      "  document.querySelectorAll(\"[data-delete]\").forEach((btn) => { btn.onclick = () => { const id = btn.getAttribute(\"data-delete\"); records = records.filter((r) => r.id !== id); persist(); render(); }; });\n" +
+      "}\n" +
+      "function resetForm() { const f = document.getElementById(\"crud-form\"); f.reset(); f.elements.id.value = \"\"; document.getElementById(\"crud-form-title\").textContent = \"Add a record\"; document.getElementById(\"crud-submit\").textContent = \"Add record\"; document.getElementById(\"crud-cancel\").style.display = \"none\"; }\n" +
+      "function startEdit(id) { const r = records.find((x) => x.id === id); if (!r) return; const f = document.getElementById(\"crud-form\"); f.elements.title.value = r.title; f.elements.category.value = r.category; f.elements.status.value = r.status; f.elements.value.value = r.value; f.elements.description.value = r.description; f.elements.id.value = r.id; document.getElementById(\"crud-form-title\").textContent = \"Edit record\"; document.getElementById(\"crud-submit\").textContent = \"Save changes\"; document.getElementById(\"crud-cancel\").style.display = \"inline-block\"; }\n" +
+      "document.getElementById(\"crud-search\").oninput = render;\n" +
+      "document.getElementById(\"crud-filter\").onchange = render;\n" +
+      "document.getElementById(\"crud-cancel\").onclick = resetForm;\n" +
+      "document.getElementById(\"crud-form\").onsubmit = (event) => { event.preventDefault(); const f = event.target; const title = f.elements.title.value.trim(); if (!title) return; const payload = { title, category: f.elements.category.value || \"General\", status: f.elements.status.value, value: Number(f.elements.value.value) || 0, description: f.elements.description.value.trim() }; const id = f.elements.id.value; if (id) { records = records.map((r) => r.id === id ? { ...r, ...payload } : r); } else { records.unshift({ id: \"rec-\" + Date.now(), ...payload, createdAt: new Date().toISOString().slice(0, 10) }); } persist(); resetForm(); render(); };\n" +
+      "render();\n";
+    return { html, js };
+  }
+
+  if (kind === "form") {
+    const topics = ["General question", "Support", "Sales", "Feedback"];
+    const html = head(input.name) +
+      "<main class=\"form-shell\"><div class=\"form-wrap\">" +
+      "<header class=\"form-head\"><span class=\"form-mark\" id=\"form-mark\">F</span><div><h1>" + name + "</h1><p>" + desc + "</p></div></header>" +
+      "<section class=\"form-card\">" +
+      "<p class=\"form-success\" id=\"form-success\" style=\"display:none\">Thanks — noted. (Demo form: messages are saved only in this browser.)</p>" +
+      "<form class=\"form-grid\" id=\"contact-form\" novalidate>" +
+      "<div class=\"form-field\"><label for=\"f-name\">Your name</label><input id=\"f-name\" placeholder=\"Jane Cooper\"/><p class=\"form-error\" id=\"err-name\" style=\"display:none\"></p></div>" +
+      "<div class=\"form-field\"><label for=\"f-email\">Email</label><input id=\"f-email\" type=\"email\" placeholder=\"jane@example.com\"/><p class=\"form-error\" id=\"err-email\" style=\"display:none\"></p></div>" +
+      "<div class=\"form-field\"><label for=\"f-topic\">Topic</label><select id=\"f-topic\">" + topics.map((t) => "<option>" + escapeHtml(t) + "</option>").join("") + "</select></div>" +
+      "<div class=\"form-field\"><label for=\"f-message\">Message</label><textarea id=\"f-message\" rows=\"4\" placeholder=\"How can we help?\"></textarea><p class=\"form-error\" id=\"err-message\" style=\"display:none\"></p></div>" +
+      "<div><button type=\"submit\" class=\"form-submit\">Send message</button></div>" +
+      "</form>" +
+      "<section class=\"form-list\"><h2 id=\"form-list-title\">Received messages (0)</h2><div id=\"form-list\"></div></section>" +
+      "</section></div></main>" + foot;
+    const js = "const STORAGE_KEY = " + storageKey + ";\n" +
+      "const APP_NAME = " + JSON.stringify(input.name) + ";\n" +
+      "let submissions = [];\ntry { submissions = JSON.parse(localStorage.getItem(STORAGE_KEY) || \"[]\"); } catch { submissions = []; }\n" +
+      HTML_ESC_JS +
+      "document.getElementById(\"form-mark\").textContent = (APP_NAME.charAt(0) || \"F\").toUpperCase();\n" +
+      "function persist() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(submissions)); } catch {} }\n" +
+      "function setError(id, text) { const el = document.getElementById(id); el.textContent = text; el.style.display = text ? \"block\" : \"none\"; }\n" +
+      "function render() {\n" +
+      "  document.getElementById(\"form-list-title\").textContent = \"Received messages (\" + submissions.length + \")\";\n" +
+      "  const list = document.getElementById(\"form-list\");\n" +
+      "  list.innerHTML = submissions.length ? submissions.map((s) => \"<article class=\\\"form-submission\\\"><div class=\\\"form-submission-main\\\"><strong>\" + esc(s.name) + \"</strong><p>\" + esc(s.email) + \" · \" + esc(s.topic) + \" · \" + esc(s.createdAt) + \"</p><p>\" + esc(s.message) + \"</p></div><button type=\\\"button\\\" data-delete=\\\"\" + esc(s.id) + \"\\\">Delete</button></article>\").join(\"\") : \"<p class=\\\"form-empty\\\">No messages yet — send the first one above.</p>\";\n" +
+      "  list.querySelectorAll(\"[data-delete]\").forEach((btn) => { btn.onclick = () => { submissions = submissions.filter((x) => x.id !== btn.getAttribute(\"data-delete\")); persist(); render(); }; });\n" +
+      "}\n" +
+      "document.getElementById(\"contact-form\").onsubmit = (event) => {\n" +
+      "  event.preventDefault();\n" +
+      "  const nameVal = document.getElementById(\"f-name\").value.trim();\n" +
+      "  const emailVal = document.getElementById(\"f-email\").value.trim();\n" +
+      "  const topicVal = document.getElementById(\"f-topic\").value;\n" +
+      "  const messageVal = document.getElementById(\"f-message\").value.trim();\n" +
+      "  let valid = true;\n" +
+      "  if (nameVal.length < 2) { setError(\"err-name\", \"Please enter your name.\"); valid = false; } else setError(\"err-name\", \"\");\n" +
+      "  if (!/^\\S+@\\S+\\.\\S+$/.test(emailVal)) { setError(\"err-email\", \"Please enter a valid email address.\"); valid = false; } else setError(\"err-email\", \"\");\n" +
+      "  if (messageVal.length < 10) { setError(\"err-message\", \"Please add a few more details (at least 10 characters).\"); valid = false; } else setError(\"err-message\", \"\");\n" +
+      "  document.getElementById(\"form-success\").style.display = \"none\";\n" +
+      "  if (!valid) return;\n" +
+      "  submissions.unshift({ id: \"sub-\" + Date.now(), name: nameVal, email: emailVal, topic: topicVal, message: messageVal, createdAt: new Date().toISOString().slice(0, 10) });\n" +
+      "  persist(); render();\n" +
+      "  document.getElementById(\"f-name\").value = \"\"; document.getElementById(\"f-email\").value = \"\"; document.getElementById(\"f-message\").value = \"\";\n" +
+      "  document.getElementById(\"form-success\").style.display = \"block\";\n" +
+      "};\n" +
+      "render();\n";
+    return { html, js };
+  }
+
+  if (kind === "landing-page") {
+    const firstSentence = escapeHtml((input.description.split(".")[0] || input.description).trim());
+    const featureCards = spec.coreFeatures.map((f, i) => "<article class=\"land-card\"><span class=\"land-num\">0" + (i + 1) + "</span><h3>" + escapeHtml(f) + "</h3><p>Everything you need, built in from day one.</p></article>").join("");
+    const html = head(input.name) +
+      "<div class=\"land-shell\">" +
+      "<header class=\"land-nav\"><a class=\"land-brand\" href=\"#top\"><span class=\"land-mark\">" + escapeHtml(input.name.charAt(0).toUpperCase() || "N") + "</span>" + name + "</a><nav><a href=\"#features\">Features</a><a href=\"#pricing\">Pricing</a><a href=\"#contact\">Contact</a></nav><a class=\"land-btn\" href=\"#pricing\">Get started</a></header>" +
+      "<main id=\"top\">" +
+      "<section class=\"land-hero\"><p class=\"land-eyebrow\">● Welcome to " + name + "</p><h1>" + name + " — " + firstSentence + "</h1><p class=\"land-sub\">" + desc + "</p><div class=\"land-ctas\"><a class=\"land-btn land-btn-primary\" href=\"#pricing\">See pricing</a><a class=\"land-btn\" href=\"#features\">Explore features</a></div></section>" +
+      "<section id=\"features\" class=\"land-section\"><h2>Features</h2><div class=\"land-grid\">" + featureCards + "</div></section>" +
+      "<section id=\"pricing\" class=\"land-section\"><h2>Pricing</h2><p class=\"land-section-sub\">Simple plans that grow with you. Cancel anytime.</p><div class=\"land-grid\">" +
+      "<article class=\"land-card\"><h3>Starter</h3><p class=\"land-price\">$0<span>/mo</span></p><p>For trying things out</p><ul><li>Core features</li><li>Community support</li><li>1 project</li></ul></article>" +
+      "<article class=\"land-card land-featured\"><span class=\"land-pop\">Most popular</span><h3>Pro</h3><p class=\"land-price\">$12<span>/mo</span></p><p>For growing teams</p><ul><li>Everything in Starter</li><li>Priority support</li><li>Unlimited projects</li></ul></article>" +
+      "<article class=\"land-card\"><h3>Team</h3><p class=\"land-price\">$29<span>/mo</span></p><p>For companies</p><ul><li>Everything in Pro</li><li>SSO and audit logs</li><li>Dedicated manager</li></ul></article>" +
+      "</div><p class=\"land-sample-note\">Sample plans — replace prices and features with your own.</p></section>" +
+      "<section id=\"contact\" class=\"land-section land-contact\"><h2>Talk to us</h2><p>" + desc + "</p><a class=\"land-btn land-btn-primary\" href=\"mailto:hello@" + slug + ".example\">Say hello</a></section>" +
+      "</main>" +
+      "<footer class=\"land-foot\"><span>© <span data-year></span> " + name + "</span><span>Built with NEXLY</span></footer>" +
+      "</div>" + foot;
+    const js = "document.querySelectorAll(\"[data-year]\").forEach((el) => { el.textContent = new Date().getFullYear(); });\n";
+    return { html, js };
+  }
+
+  // portfolio
+  const portfolioProjects = KIND_PORTFOLIO_PROJECTS;
+  const projectCards = portfolioProjects.map((p) => "<article class=\"pf-card\"><span class=\"pf-tag\">" + escapeHtml(p.tag) + "</span><h3>" + escapeHtml(p.title) + "</h3><p>" + escapeHtml(p.description) + "</p></article>").join("");
+  const chips = spec.coreFeatures.slice(0, 4).map((f) => "<span class=\"pf-chip\">" + escapeHtml(f) + "</span>").join("");
+  const skills = spec.coreFeatures.map((f) => "<li>" + escapeHtml(f) + "</li>").join("");
+  const html = head(input.name) +
+    "<div class=\"pf-shell\">" +
+    "<header class=\"pf-nav\"><a class=\"pf-brand\" href=\"#top\"><span class=\"pf-mark\">" + escapeHtml(input.name.charAt(0).toUpperCase() || "P") + "</span>" + name + "</a><nav><a href=\"#work\">Work</a><a href=\"#about\">About</a><a href=\"#contact\">Contact</a></nav><a class=\"pf-btn\" href=\"#contact\">Hire me</a></header>" +
+    "<main id=\"top\">" +
+    "<section class=\"pf-hero\"><p class=\"pf-eyebrow\">Portfolio</p><h1>" + name + "</h1><p class=\"pf-lead\">" + desc + "</p><div class=\"pf-chips\">" + chips + "</div><a class=\"pf-btn pf-btn-primary\" href=\"#work\">View my work</a></section>" +
+    "<section id=\"work\" class=\"pf-section\"><h2>Selected work</h2><p class=\"pf-sample-note\">Sample projects — replace them with your work.</p><div class=\"pf-grid\">" + projectCards + "</div></section>" +
+    "<section id=\"about\" class=\"pf-section\"><h2>About</h2><p>" + desc + "</p><ul class=\"pf-skills\">" + skills + "</ul></section>" +
+    "<section id=\"contact\" class=\"pf-section pf-contact\"><h2>Contact</h2><p>Have a project in mind? Send a message and I will get back to you.</p>" +
+    "<form id=\"pf-form\"><input required type=\"text\" placeholder=\"Your name\" aria-label=\"Your name\"/><input required type=\"email\" placeholder=\"Email\" aria-label=\"Email\"/><textarea required placeholder=\"Project details\" aria-label=\"Project details\" rows=\"4\"></textarea><button class=\"pf-btn pf-btn-primary\" type=\"submit\">Send message</button></form>" +
+    "<p class=\"pf-sent\" id=\"pf-sent\" style=\"display:none\">Thanks — your message was noted. (Demo form: nothing was sent anywhere.)</p></section>" +
+    "</main>" +
+    "<footer class=\"pf-foot\"><span>© <span data-year></span> " + name + "</span><span>Portfolio built with NEXLY</span></footer>" +
+    "</div>" + foot;
+  const js = "document.querySelectorAll(\"[data-year]\").forEach((el) => { el.textContent = new Date().getFullYear(); });\n" +
+    "const pfForm = document.getElementById(\"pf-form\");\n" +
+    "if (pfForm) pfForm.onsubmit = (event) => { event.preventDefault(); pfForm.style.display = \"none\"; document.getElementById(\"pf-sent\").style.display = \"block\"; };\n";
+  return { html, js };
+}
+
+function reactKindShell(input: { name: string; description: string }, slug: string, spec: SpecObject, kind: Exclude<AppKind, "dashboard">, component: string, css: string, data: string): Record<string, string> {
+  return {
+    "package.json": JSON.stringify({ name: slug, private: true, version: "1.0.0", type: "module", scripts: { dev: "vite --host 0.0.0.0", build: "vite build", preview: "vite preview" }, dependencies: { react: "^19.0.0", "react-dom": "^19.0.0" }, devDependencies: { vite: "^7.0.0", typescript: "^5.8.0", "@vitejs/plugin-react": "^5.0.0" } }, null, 2),
+    "index.html": "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/><title>" + escapeHtml(input.name) + "</title></head><body><div id=\"root\"></div><script type=\"module\" src=\"/src/main.tsx\"></script></body></html>",
+    "vite.config.ts": "import { defineConfig } from \"vite\";\nimport react from \"@vitejs/plugin-react\";\nexport default defineConfig({ plugins: [react()] });\n",
+    "tsconfig.json": JSON.stringify({ compilerOptions: { target: "ES2022", lib: ["ES2022", "DOM", "DOM.Iterable"], module: "ESNext", moduleResolution: "Bundler", jsx: "react-jsx", strict: true, skipLibCheck: true, noEmit: true }, include: ["src"] }, null, 2),
+    "src/main.tsx": "import React from \"react\";\nimport { createRoot } from \"react-dom/client\";\nimport App from \"./App\";\nimport \"./styles.css\";\ncreateRoot(document.getElementById(\"root\")!).render(<React.StrictMode><App /></React.StrictMode>);\n",
+    "src/App.tsx": component,
+    "src/data.ts": data,
+    "src/styles.css": css,
+    "supabase/schema.sql": generateSqlSchema(spec),
+    "README.md": kindReadme({ ...input, stack: "react" }, kind, spec),
+  };
+}
+
+function nextKindShell(input: { name: string; description: string }, slug: string, spec: SpecObject, kind: Exclude<AppKind, "dashboard">, component: string, css: string, data: string): Record<string, string> {
+  const clientComponent = component.replace('from "./data"', 'from "../lib/data"');
+  return {
+    "package.json": JSON.stringify({ name: slug, private: true, version: "1.0.0", scripts: { dev: "next dev", build: "next build", start: "next start" }, dependencies: { next: "^16.0.0", react: "^19.0.0", "react-dom": "^19.0.0" }, devDependencies: { typescript: "^5.8.0", "@types/react": "^19.0.0", "@types/node": "^22.0.0" } }, null, 2),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { target: "ES2022", lib: ["dom", "esnext"], jsx: "preserve", module: "esnext", moduleResolution: "bundler", strict: true, esModuleInterop: true, allowJs: true, skipLibCheck: true }, include: ["app/**/*", "lib/**/*"] }, null, 2),
+    "app/page.tsx": "\"use client\";\n" + clientComponent,
+    "app/layout.tsx": "import type { Metadata } from \"next\";\nimport \"./globals.css\";\nexport const metadata: Metadata = { title: " + JSON.stringify(input.name) + ", description: " + JSON.stringify(input.description) + " };\nexport default function RootLayout({ children }: { children: React.ReactNode }) { return <html lang=\"en\"><body>{children}</body></html>; }\n",
+    "app/globals.css": css,
+    "lib/data.ts": data,
+    "supabase/schema.sql": generateSqlSchema(spec),
+    "README.md": kindReadme({ ...input, stack: "next" }, kind, spec),
+  };
+}
+
+export function generateKindFiles(kind: Exclude<AppKind, "dashboard">, input: { name: string; description: string; stack: SupportedStack; instructions?: string[] }, spec: SpecObject): Record<string, string> | null {
+  if (input.stack === "node") return null;
+  const slug = humanizeSlug(input.name);
+  const data = kindDataContent(kind, input, slug, spec);
+  const css = KIND_CSS[kind];
+  if (input.stack === "html") {
+    const { html, js } = htmlKindContent(kind, input, slug, spec);
+    return {
+      "index.html": html,
+      "styles.css": css,
+      "app.js": js,
+      "package.json": JSON.stringify({ name: slug, private: true, version: "1.0.0", scripts: { dev: "npx serve ." } }, null, 2),
+      "supabase/schema.sql": generateSqlSchema(spec),
+      "README.md": kindReadme(input, kind, spec),
+    };
+  }
+  const component = KIND_COMPONENT_BUILDERS[kind]();
+  if (input.stack === "next") return nextKindShell(input, slug, spec, kind, component, css, data);
+  return reactKindShell(input, slug, spec, kind, component, css, data);
+}
+
 export function generateProjectFiles(input: {
   name: string;
   description: string;
@@ -423,6 +1691,11 @@ export function generateProjectFiles(input: {
   instructions?: string[];
 }): Record<string, string> {
   const spec = createSpecification(input);
+  const kind = detectAppKind(`${input.description} ${(input.instructions || []).join(" ")}`);
+  if (kind && kind !== "dashboard") {
+    const kindFiles = generateKindFiles(kind, input, spec);
+    if (kindFiles) return kindFiles;
+  }
   const category = spec.category;
   const palette = choosePalette(`${input.description} ${category}`, input.instructions || []);
   const darkPreferred = /dark mode|dark theme/i.test(`${input.description} ${(input.instructions || []).join(" ")}`);
@@ -575,6 +1848,31 @@ export function patchProjectFiles(existing: Record<string, string>, prompt: stri
     }
   }
 
+  // App creation intent: replace the current app with a dedicated generated
+  // app when the user asks to create a known application type. The engine
+  // saves a checkpoint before persisting these changes.
+  const creationKind = detectCreationRequest(prompt);
+  if (creationKind && !diagnostics.length) {
+    const currentStack: SupportedStack = files["server/index.mjs"] ? "node" : files["app/page.tsx"] ? "next" : files["app.js"] ? "html" : "react";
+    if (currentStack === "node") {
+      changes.push("A " + APP_KIND_LABELS[creationKind].toLowerCase() + " is a web app, but this project is a Node.js API service, so I did not change any files. Create a new React, Next.js, or HTML project for it, or configure an AI provider in Settings for open-ended edits.");
+      return { files, summary: changes.join(" "), changedPaths };
+    }
+    const creationDataText = files["src/data.ts"] || files["lib/data.ts"] || "";
+    const appName = creationDataText.match(/"name":\s*"([^"]{2,100})"/)?.[1] || files["index.html"]?.match(/<title>([^<]{2,100})<\/title>/)?.[1] || "My App";
+    const existingDescription = creationDataText.match(/"description":\s*"([^"]{10,300})"/)?.[1] || "";
+    const kindDescription = existingDescription ? existingDescription + " — " + prompt : prompt;
+    const specForKind = createSpecification({ name: appName, description: kindDescription, stack: currentStack });
+    const generated = generateKindFiles(creationKind, { name: appName, description: kindDescription, stack: currentStack }, specForKind);
+    if (generated) {
+      return {
+        files: generated,
+        summary: "Created a new " + APP_KIND_LABELS[creationKind] + " app for \"" + appName + "\" (" + Object.keys(generated).length + " files) with the built-in generator, replacing the previous app. A checkpoint of the previous version was saved before replacing it, so you can restore it from History if needed.",
+        changedPaths: Object.keys(generated),
+      };
+    }
+  }
+
   const cssPath = Object.keys(files).find((p) => p.endsWith(".css"));
   if (cssPath) {
     let css = files[cssPath];
@@ -638,6 +1936,26 @@ export function patchProjectFiles(existing: Record<string, string>, prompt: stri
     }
   }
 
+  // Section insertion for generated apps: add a pricing section before the footer.
+  if (!diagnostics.length && /\bpricing\b/i.test(prompt) && /\b(add|include|insert)\b/i.test(prompt)) {
+    const sectionTarget = ["src/App.tsx", "app/workspace.tsx", "app/page.tsx", "index.html"].find((p) => files[p]);
+    const sectionCss = Object.keys(files).find((p) => p.endsWith(".css"));
+    if (sectionTarget && !/id="pricing"|id='pricing'/.test(files[sectionTarget])) {
+      const sectionMarkup = sectionTarget.endsWith(".html") ? PRICING_SECTION_HTML : PRICING_SECTION_JSX;
+      if (/<footer[\s>]/.test(files[sectionTarget])) {
+        files[sectionTarget] = files[sectionTarget].replace(/<footer/, () => sectionMarkup + "<footer");
+        changedPaths.push(sectionTarget);
+        changes.push("Added a pricing section to " + sectionTarget);
+        if (sectionCss && !files[sectionCss].includes(".nx-pricing")) {
+          files[sectionCss] = files[sectionCss] + "\n" + NX_PRICING_CSS;
+          changedPaths.push(sectionCss);
+        }
+      }
+    } else if (sectionTarget) {
+      changes.push("The app already includes a pricing section in " + sectionTarget + "; no change was needed.");
+    }
+  }
+
   // Explicit create file instruction
   const createMatch = prompt.match(/(?:create|add)\s+(?:file\s+)?[`"]?([a-zA-Z0-9._/-]+\.(?:tsx?|jsx?|css|json|md|html|sql))[`"]?/i);
   if (createMatch && createMatch[1]) {
@@ -657,7 +1975,7 @@ export function patchProjectFiles(existing: Record<string, string>, prompt: stri
   }
 
   if (changedPaths.length === 0) {
-    changes.push("Inspected existing files and preserved architecture; no targeted automated patch matched this request. Configure an external AI provider in Settings for open-ended code edits.");
+    changes.push("I inspected your existing files but found no built-in generator or targeted patch for this request, so I changed nothing. The built-in generator can create these apps in Build mode: calculator, landing page, portfolio, to-do list, dashboard, CRUD records app, and forms. For open-ended code beyond those, add an AI provider key in Settings (with a monthly budget) and select that model — paid models are only ever called with your configured key and budget.");
   }
   return { files, summary: changes.join(" "), changedPaths };
 }
