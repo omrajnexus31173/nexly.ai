@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { projectInstructions, projects } from "@/db/schema";
-import { invokeModel, selectEligibleModels, type ChatMessage } from "@/lib/ai/providers";
+import { invokeModel, selectEligibleModels, summarizeProviderFailures, PROVIDER_ERROR_KIND_LABELS, type ChatMessage, type ProviderErrorKind, type ProviderFailureEntry } from "@/lib/ai/providers";
 import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
 import { safeProjectPath } from "@/lib/security";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
@@ -67,6 +67,7 @@ export async function runAgentSession(input: {
   let fileMap = Object.fromEntries(files.map((f) => [f.path, f.content]));
   const changedPaths = new Set<string>();
   let fallbackFrom: string | undefined;
+  const providerFailures: ProviderFailureEntry[] = [];
   let modelLabel = "NEXLY Local Architect";
   let responseText = "";
   let patchSummary = "";
@@ -193,9 +194,10 @@ export async function runAgentSession(input: {
         }
         if (completed) break;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const kind = (error as { providerErrorKind?: ProviderErrorKind })?.providerErrorKind || "unknown";
+        providerFailures.push({ modelId: candidate.id, label: candidate.label, kind });
         fallbackFrom = fallbackFrom || candidate.id;
-        await emit({ type: "fallback", message: `${candidate.label} failed (${message.slice(0, 220)}). Switching to next eligible model.` });
+        await emit({ type: "fallback", message: `${candidate.label} failed (${PROVIDER_ERROR_KIND_LABELS[kind]}). Switching to next eligible model.` });
         if (candidate.id === "nexly-local-architect") break;
       }
     }
@@ -222,17 +224,19 @@ export async function runAgentSession(input: {
       }
       if (fallbackFrom) responseText += `\n\nNote: ${fallbackFrom} failed during this session, so the result above may be incomplete.`;
     }
+    const failureLines = summarizeProviderFailures(providerFailures);
     if (mode === "build" && !changedPaths.size && responseText) {
-      responseText = "I did not change any project files and no verified build ran, so I cannot confirm this request was completed. If you expected a new app or edit, ask again, check the selected model and budget in Settings, or use a built-in app type (calculator, landing page, portfolio, to-do list, dashboard, CRUD records, forms).\n\n" + responseText;
+      responseText = "I did not change any project files and no verified build ran, so I cannot confirm this request was completed. If you expected a new app or edit, ask again, check the selected model and budget in Settings, or use a built-in app type (calculator, landing page, portfolio, to-do list, dashboard, CRUD records, forms).\n\n" + responseText + (failureLines.length ? `\n\nProvider failures:\n${failureLines.join("\n")}` : "");
     }
     if (!responseText && mode === "chat") {
-      responseText = localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []);
+      responseText = localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []) + (failureLines.length ? `\n\nExternal provider failures (answered locally instead):\n${failureLines.join("\n")}` : "");
       modelLabel = `NEXLY Local Architect (fallback from ${fallbackFrom || "external provider"})`;
       await emit({ type: "fallback", message: "External providers unavailable. Falling back to NEXLY Local Architect read-only context analyzer." });
     } else if (!responseText && changedPaths.size) {
       responseText = `Applied changes to ${[...changedPaths].join(", ")} via ${modelLabel}.`;
     } else if (!responseText) {
-      responseText = `All configured external providers failed${fallbackFrom ? ` (first failure: ${fallbackFrom})` : ""}. Task paused safely without claiming completion. Check provider status, rate limits, or budget in Settings, or select NEXLY Local Architect.`;
+      responseText = `All configured external providers failed${fallbackFrom ? ` (first failure: ${fallbackFrom})` : ""}.${failureLines.length ? `\n${failureLines.join("\n")}` : ""}\nTask paused safely without claiming completion. See Settings → Provider errors for details, top up provider credits or fix keys there, or select NEXLY Local Architect.`;
+      await emit({ type: "error", message: responseText });
     }
     await emit({ type: "final", message: responseText });
   }

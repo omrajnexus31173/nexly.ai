@@ -1,4 +1,4 @@
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { modelUsageLogs, providerCredentials, userSettings } from "@/db/schema";
 import { decryptSecret } from "@/lib/security";
@@ -23,7 +23,7 @@ export interface ModelDescriptor {
 
 export const MODEL_REGISTRY: ModelDescriptor[] = [
   { id: "nexly-local-architect", label: "NEXLY Local Architect (Deterministic)", provider: "local", codingScore: 5, reasoningScore: 5, contextWindow: 32000, supportsTools: true, supportsStreaming: true, paid: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0, maxOutputTokens: 4096 },
-  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "gemini", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.3, outputCostPerMillionUsd: 2.5, maxOutputTokens: 16384 },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", provider: "gemini", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.3, outputCostPerMillionUsd: 2.5, maxOutputTokens: 16384 },
   { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", codingScore: 8, reasoningScore: 8, contextWindow: 128000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.27, outputCostPerMillionUsd: 1.1, maxOutputTokens: 8192 },
   { id: "gpt-4.1-mini", label: "GPT-4.1 Mini", provider: "openai", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.4, outputCostPerMillionUsd: 1.6, maxOutputTokens: 16384 },
   { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", provider: "anthropic", codingScore: 8, reasoningScore: 8, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 1.0, outputCostPerMillionUsd: 5.0, maxOutputTokens: 16384 },
@@ -43,6 +43,9 @@ export interface ToolCallRequest {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  // Gemini 3.x function-calling requires echoing the per-part
+  // thoughtSignature back on the following turn; preserved when present.
+  thoughtSignature?: string;
 }
 
 export interface ProviderResponse {
@@ -118,31 +121,124 @@ export async function resolveApiKey(userId: string, provider: ProviderId): Promi
 interface CircuitState { failures: number; cooldownUntil: number }
 const circuitBreakers = new Map<string, CircuitState>();
 
-export function getCircuitState(modelId: string) {
-  const state = circuitBreakers.get(modelId);
+export function getCircuitState(userId: string, modelId: string) {
+  const state = circuitBreakers.get(`${userId}:${modelId}`);
   if (!state) return { open: false, failures: 0 };
   return { open: state.cooldownUntil > Date.now(), failures: state.failures, retryAfterSeconds: Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 1000)) };
 }
 
-export function recordModelFailure(modelId: string) {
-  const current = circuitBreakers.get(modelId) || { failures: 0, cooldownUntil: 0 };
+export function recordModelFailure(userId: string, modelId: string, hardFailure = false) {
+  const key = `${userId}:${modelId}`;
+  const current = circuitBreakers.get(key) || { failures: 0, cooldownUntil: 0 };
   current.failures += 1;
-  if (current.failures >= 3) current.cooldownUntil = Date.now() + 120_000;
-  circuitBreakers.set(modelId, current);
+  // Hard failures (no credits / rejected key / model unavailable) are
+  // deterministic: cool down immediately for the long window. Transient
+  // failures keep the 3-strike, 120s behaviour.
+  if (hardFailure) current.cooldownUntil = Date.now() + PROVIDER_HARD_FAILURE_COOLDOWN_MS;
+  else if (current.failures >= 3) current.cooldownUntil = Date.now() + 120_000;
+  circuitBreakers.set(key, current);
 }
 
-export function resetCircuitBreaker(modelId: string) {
-  circuitBreakers.delete(modelId);
+export function resetCircuitBreaker(userId: string, modelId: string) {
+  circuitBreakers.delete(`${userId}:${modelId}`);
+}
+
+// --- F2/F3: body-aware provider error taxonomy + persistent cooldowns ---
+// Credit exhaustion, rejected credentials, and unavailable models are
+// deterministic: never retried as transient, and excluded (per user +
+// model) for PROVIDER_HARD_FAILURE_COOLDOWN_MS. The DB-backed cooldown
+// (derived from modelUsageLogs) survives serverless cold starts; the
+// in-memory breaker above is only a fast path. Keyed by userId, so one
+// user's failures can never disable another user's provider access.
+export const PROVIDER_HARD_FAILURE_COOLDOWN_MS = 15 * 60_000;
+
+export type ProviderErrorKind =
+  | "credit_exhausted" | "auth_invalid" | "model_unavailable"
+  | "rate_limited" | "server_error" | "timeout" | "unknown";
+
+export const PROVIDER_ERROR_KIND_LABELS: Record<ProviderErrorKind, string> = {
+  credit_exhausted: "insufficient credits",
+  auth_invalid: "API key rejected",
+  model_unavailable: "model unavailable for this account",
+  rate_limited: "rate limited",
+  server_error: "provider server error",
+  timeout: "provider timeout",
+  unknown: "provider error",
+};
+
+const PROVIDER_FAILURE_ADVICE: Record<ProviderErrorKind, string> = {
+  credit_exhausted: "add credits to the provider account or select another model",
+  auth_invalid: "check or replace the API key in Settings",
+  model_unavailable: "select a different model for this provider",
+  rate_limited: "wait a moment and retry",
+  server_error: "temporarily unavailable — retry shortly",
+  timeout: "temporarily unavailable — retry shortly",
+  unknown: "see Provider errors in Settings",
+};
+
+export function classifyProviderError(provider: string, text: string): { kind: ProviderErrorKind; retryable: boolean } {
+  const t = text.toLowerCase();
+  if (/http 402|credit balance is too low|insufficient (balance|credit|funds|quota)|insufficient_quota|no credits remaining|payment required/.test(t))
+    return { kind: "credit_exhausted", retryable: false };
+  if (/http 404|model[^.]{0,60}(not found|no longer available|is unavailable)|not_found/.test(t))
+    return { kind: "model_unavailable", retryable: false };
+  if (/http 401|http 403|invalid api key|api key not valid|authentication fails|unauthorized|permission denied|api key expired/.test(t))
+    return { kind: "auth_invalid", retryable: false };
+  if (/http 429|rate.?limit|too many requests|resource_exhausted/.test(t))
+    return { kind: "rate_limited", retryable: true };
+  if (/timeout|timed out|operation was aborted|etimedout/.test(t))
+    return { kind: "timeout", retryable: true };
+  if (/http 5\d\d|fetch failed|econnreset|socket|service unavailable/.test(t))
+    return { kind: "server_error", retryable: true };
+  return { kind: "unknown", retryable: false };
+}
+
+export function isHardProviderFailure(kind: ProviderErrorKind): boolean {
+  return kind === "credit_exhausted" || kind === "auth_invalid" || kind === "model_unavailable";
+}
+
+export interface ProviderFailureEntry { modelId: string; label: string; kind: ProviderErrorKind }
+
+export function summarizeProviderFailures(failures: ProviderFailureEntry[]): string[] {
+  return failures.map((f) => `${f.label}: ${PROVIDER_ERROR_KIND_LABELS[f.kind]} — ${PROVIDER_FAILURE_ADVICE[f.kind]}`);
+}
+
+// Latest usage-log row per model for this user decides cooldown: a hard
+// error suppresses the model until the window passes; a later success
+// (recovery) clears it immediately. Scoped strictly by userId.
+async function getHardFailureCooldowns(userId: string): Promise<Map<string, { kind: ProviderErrorKind; untilMs: number }>> {
+  const since = new Date(Date.now() - PROVIDER_HARD_FAILURE_COOLDOWN_MS);
+  const rows = await db.select({ provider: modelUsageLogs.provider, model: modelUsageLogs.model, status: modelUsageLogs.status, errorMessage: modelUsageLogs.errorMessage, createdAt: modelUsageLogs.createdAt })
+    .from(modelUsageLogs)
+    .where(and(eq(modelUsageLogs.userId, userId), gte(modelUsageLogs.createdAt, since)))
+    .orderBy(desc(modelUsageLogs.createdAt))
+    .limit(200);
+  const cooldowns = new Map<string, { kind: ProviderErrorKind; untilMs: number }>();
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.model)) continue;
+    seen.add(row.model);
+    if (row.status !== "error" || !row.errorMessage) continue;
+    const tagged = row.errorMessage.match(/^\[([a-z_]+)\]/)?.[1] as ProviderErrorKind | undefined;
+    const kind = tagged && tagged in PROVIDER_ERROR_KIND_LABELS
+      ? tagged
+      : classifyProviderError(row.provider, row.errorMessage).kind;
+    if (isHardProviderFailure(kind)) {
+      cooldowns.set(row.model, { kind, untilMs: new Date(row.createdAt).getTime() + PROVIDER_HARD_FAILURE_COOLDOWN_MS });
+    }
+  }
+  return cooldowns;
 }
 
 export async function selectEligibleModels(userId: string, preference: string, taskComplexity: number): Promise<{ candidates: ModelDescriptor[]; reason?: string }> {
   const status = await getProviderStatus(userId);
+  const hardCooldowns = await getHardFailureCooldowns(userId);
   const [local, ...paidModels] = MODEL_REGISTRY;
   const paidAuthorized = status.allowPaidModels && status.monthlyBudgetCents > 0;
   const availableConfigured = paidModels.filter((model) => {
     const info = status.availability.find((item) => item.provider === model.provider);
-    const circuit = getCircuitState(model.id);
-    return Boolean(info?.configured && info.enabled && !circuit.open);
+    const circuit = getCircuitState(userId, model.id);
+    return Boolean(info?.configured && info.enabled && !circuit.open && !hardCooldowns.has(model.id));
   });
 
   if (preference === "local") return { candidates: [local] };
@@ -155,7 +251,9 @@ export async function selectEligibleModels(userId: string, preference: string, t
     if (!paidAuthorized) return { candidates: [], reason: `Paid AI calls are blocked. Enable paid usage and set a monthly budget in Settings first.` };
     const providerBudget = info.budgetCents || status.monthlyBudgetCents;
     if (info.spentCents >= status.monthlyBudgetCents || info.spentCents >= providerBudget) return { candidates: [], reason: `${requested.provider} budget is exhausted (spent $${(info.spentCents / 100).toFixed(2)}). Raise the budget in Settings or choose another model.` };
-    if (getCircuitState(requested.id).open) return { candidates: [], reason: `${requested.id} circuit breaker is temporarily open after repeated provider failures.` };
+    const cooldown = hardCooldowns.get(requested.id);
+    if (cooldown) return { candidates: [], reason: `${requested.id} is temporarily unavailable (${PROVIDER_ERROR_KIND_LABELS[cooldown.kind]}) after a provider failure. Retry in a few minutes or choose another model.` };
+    if (getCircuitState(userId, requested.id).open) return { candidates: [], reason: `${requested.id} circuit breaker is temporarily open after repeated provider failures.` };
     const [specific] = MODEL_REGISTRY.filter((m) => m.provider === requested.provider);
     return { candidates: requested.id === specific.id ? [requested] : [requested, ...availableConfigured.filter((m) => m.provider !== requested.provider), local] };
   }
@@ -315,7 +413,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
   for (const m of messages) for (const tc of m.toolCalls || []) callNameById.set(tc.id, tc.name);
   const contents = messages.filter((m) => m.role !== "system").map((m) => {
     if (m.role === "tool") return { role: "user", parts: [{ functionResponse: { name: m.toolName || callNameById.get(m.toolCallId || "") || "tool", response: { output: m.content.slice(0, 12000) } } }] };
-    if (m.role === "assistant" && m.toolCalls) return { role: "model", parts: [...(m.content ? [{ text: m.content }] : []), ...m.toolCalls.map((tc) => ({ functionCall: { name: tc.name, args: tc.arguments } }))] };
+    if (m.role === "assistant" && m.toolCalls) return { role: "model", parts: [...(m.content ? [{ text: m.content }] : []), ...m.toolCalls.map((tc) => ({ functionCall: { name: tc.name, args: tc.arguments }, ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}) }))] };
     return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] };
   });
   const geminiBase = (process.env.NEXLY_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
@@ -335,7 +433,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
     let streamedText = "";
     let inputTokens = 0;
     let outputTokens = 0;
-    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const calls: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }> = [];
     const seenCalls = new Set<string>();
     for (;;) {
       const { done, value } = await reader.read();
@@ -352,7 +450,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
             if (part.text) { streamedText += part.text; await onDelta(part.text); }
             if (part.functionCall) {
               const key = `${part.functionCall.name}:${JSON.stringify(part.functionCall.args || {})}`;
-              if (!seenCalls.has(key)) { seenCalls.add(key); calls.push({ name: part.functionCall.name, args: part.functionCall.args || {} }); }
+              if (!seenCalls.has(key)) { seenCalls.add(key); calls.push({ name: part.functionCall.name, args: part.functionCall.args || {}, thoughtSignature: part.thoughtSignature }); }
             }
           }
         } catch { /* partial SSE chunk */ }
@@ -360,7 +458,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
     }
     return {
       text: streamedText,
-      toolCalls: calls.map((c, i) => ({ id: `${c.name}-${i}`, name: c.name, arguments: c.args })),
+      toolCalls: calls.map((c, i) => ({ id: `${c.name}-${i}`, name: c.name, arguments: c.args, ...(c.thoughtSignature ? { thoughtSignature: c.thoughtSignature } : {}) })),
       inputTokens,
       outputTokens,
     };
@@ -371,7 +469,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
   if (text && onDelta) await onDelta(text);
   return {
     text,
-    toolCalls: parts.filter((p: { functionCall?: { name: string; args: Record<string, unknown> } }) => p.functionCall).map((p: { functionCall: { name: string; args: Record<string, unknown> } }, i: number) => ({ id: p.functionCall.name + "-" + i, name: p.functionCall.name, arguments: p.functionCall.args || {} })),
+    toolCalls: parts.filter((p: { functionCall?: { name: string; args: Record<string, unknown> }; thoughtSignature?: string }) => p.functionCall).map((p: { functionCall: { name: string; args: Record<string, unknown> }; thoughtSignature?: string }, i: number) => ({ id: p.functionCall.name + "-" + i, name: p.functionCall.name, arguments: p.functionCall.args || {}, ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}) })),
     inputTokens: data.usageMetadata?.promptTokenCount || 0,
     outputTokens: data.usageMetadata?.candidatesTokenCount || 0,
   };
@@ -389,12 +487,13 @@ export async function invokeModel(userId: string, projectId: string | null, mode
   const apiKey = await resolveApiKey(userId, model.provider);
   if (!apiKey) throw new Error(`${model.provider} API key not configured`);
   let lastError: unknown;
+  let failureKind: ProviderErrorKind = "unknown";
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const result = model.provider === "anthropic" ? await callAnthropic(model, apiKey, messages, toolDefs, onDelta)
         : model.provider === "gemini" ? await callGemini(model, apiKey, messages, toolDefs, onDelta)
         : await callOpenAICompatible(model, apiKey, messages, toolDefs, onDelta);
-      resetCircuitBreaker(model.id);
+      resetCircuitBreaker(userId, model.id);
       const costCents = estimateCostCents(model, result.inputTokens, result.outputTokens);
       await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents, status: "success" });
       const [credential] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, model.provider))).limit(1);
@@ -403,14 +502,17 @@ export async function invokeModel(userId: string, projectId: string | null, mode
     } catch (error) {
       lastError = error;
       const text = error instanceof Error ? error.message : String(error);
-      const retryable = /HTTP 429|HTTP 5\d\d|timeout|ECONNRESET|fetch failed/i.test(text);
-      await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: 0, outputTokens: 0, costCents: 0, status: "error", errorMessage: text.slice(0, 400) });
+      const classified = classifyProviderError(model.provider, text);
+      failureKind = classified.kind;
+      await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: 0, outputTokens: 0, costCents: 0, status: "error", errorMessage: `[${classified.kind}] ${text}`.slice(0, 400) });
       const [credential] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, model.provider))).limit(1);
-      if (credential) await db.update(providerCredentials).set({ lastError: text.slice(0, 300) }).where(eq(providerCredentials.id, credential.id));
-      if (!retryable || attempt === 1) break;
+      if (credential) await db.update(providerCredentials).set({ lastError: `[${classified.kind}] ${text}`.slice(0, 300) }).where(eq(providerCredentials.id, credential.id));
+      if (!classified.retryable || attempt === 1) break;
       await new Promise((resolve) => setTimeout(resolve, 750 * (attempt + 1)));
     }
   }
-  recordModelFailure(model.id);
-  throw lastError instanceof Error ? lastError : new Error("Model provider failed");
+  recordModelFailure(userId, model.id, isHardProviderFailure(failureKind));
+  const failure = new Error(lastError instanceof Error ? lastError.message : "Model provider failed") as Error & { providerErrorKind?: ProviderErrorKind };
+  failure.providerErrorKind = failureKind;
+  throw failure;
 }
