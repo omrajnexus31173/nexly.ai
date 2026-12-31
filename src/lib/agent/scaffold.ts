@@ -446,8 +446,8 @@ export function detectAppKind(text: string): AppKind | null {
   if (/landing page|marketing (page|site|website)|product landing|waitlist/i.test(lower)) return "landing-page";
   if (/\btodo\b|to-do|task (list|manager|tracker|app)|checklist app|things to do/i.test(lower)) return "todo";
   if (/\bcrud\b|expense tracker|budget tracker|inventory (manager|tracker|app|system)|record (manager|tracker)|manage (customers|products|inventory|employees|students|records|orders)\b/i.test(lower)) return "crud";
-  if (/\bform\b|survey|questionnaire|registration page|sign-?up form|contact form|feedback form|application form/i.test(lower)) return "form";
   if (/dashboard|admin panel|analytics (dashboard|panel)/i.test(lower)) return "dashboard";
+  if (/\bform\b|survey|questionnaire|registration page|sign-?up form|contact form|feedback form|application form/i.test(lower)) return "form";
   return null;
 }
 
@@ -458,6 +458,8 @@ export function detectCreationRequest(prompt: string): Exclude<AppKind, "dashboa
   // "add a calculator feature/widget" is an edit request, not app creation.
   if (/\b(add|attach|insert|include)\b[^.]{0,40}\b(feature|widget|section|panel|module)\b/.test(lower)) return null;
   if (/\b(create|build|make|generate|design|develop|convert|replace)\b/.test(lower)) return kind;
+  // Edit requests ("update my calculator app") must never trigger replacement.
+  if (/\b(update|fix|change|modify|edit|improve|restyle|redesign|refresh|tweak|adjust|remove|delete)\b/.test(lower)) return null;
   if (/^(a|an|the)?\s*(simple\s+|new\s+)?(calculator|landing|portfolio|todo|to-do|crud|form)\b/.test(lower)) return kind;
   if (/\b(website|web app|webapp|site|app|page|tool)\b/.test(lower)) return kind;
   return null;
@@ -526,6 +528,7 @@ const LANDING_CSS = KIND_BASE_CSS + `
 .land-pop { position: absolute; top: -11px; right: 14px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; }
 .land-price { font-size: 34px; font-weight: 800; color: var(--ink); margin: 8px 0 2px; }
 .land-price span { font-size: 14px; color: var(--muted); font-weight: 600; }
+.land-sample-note { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
 .land-contact { text-align: center; }
 .land-contact p { color: var(--muted); max-width: 560px; margin: 8px auto 18px; line-height: 1.55; }
 .land-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 1px solid #e2e7f0; padding: 18px 0 4px; color: var(--muted); font-size: 13px; }
@@ -560,6 +563,7 @@ const PORTFOLIO_CSS = KIND_BASE_CSS + `
 .pf-contact form { display: grid; gap: 10px; max-width: 520px; margin-top: 14px; }
 .pf-contact input, .pf-contact textarea { border: 1px solid #ddd3f5; border-radius: 10px; padding: 11px 13px; font-size: 15px; background: #fff; width: 100%; }
 .pf-sent { background: #eafaf0; border: 1px solid #b8e6c9; color: #17663a; border-radius: 10px; padding: 12px 14px; max-width: 520px; }
+.pf-sample-note { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; }
 .pf-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 1px solid #e9e2f8; padding: 18px 0 4px; color: var(--muted); font-size: 13px; }
 @media (max-width: 640px) { .pf-nav nav { display: none; } }
 `;
@@ -621,6 +625,7 @@ const CRUD_CSS = KIND_BASE_CSS + `
 .crud-btn { background: #0f766e; color: #fff; border: 0; border-radius: 10px; padding: 11px 18px; font-weight: 700; cursor: pointer; }
 .crud-btn-ghost { background: #fff; color: #42536b; border: 1px solid #d7dfec; }
 .crud-empty { color: #71839a; text-align: center; padding: 20px 0 6px; }
+.crud-sample-note { color: #71839a; font-size: 13px; margin: 0 0 12px; }
 `;
 
 const FORM_CSS = KIND_BASE_CSS + `
@@ -657,12 +662,13 @@ const NX_PRICING_CSS = `
 .nx-pricing-card p { color: #55607a; margin: 4px 0; }
 .nx-price { font-size: 30px; font-weight: 800; color: #101828; }
 .nx-price span { font-size: 13px; color: #55607a; font-weight: 600; }
+.nx-sample-note { color: #71839a; font-size: 12.5px; margin-top: 10px; }
 `;
 
-const PRICING_SECTION_JSX = `<section id="pricing" className="nx-pricing"><h2>Pricing</h2><div className="nx-pricing-grid"><article className="nx-pricing-card"><h3>Starter</h3><p className="nx-price">$0<span>/mo</span></p><p>For trying things out</p></article><article className="nx-pricing-card featured"><h3>Pro</h3><p className="nx-price">$12<span>/mo</span></p><p>For growing teams</p></article><article className="nx-pricing-card"><h3>Team</h3><p className="nx-price">$29<span>/mo</span></p><p>For companies</p></article></div></section>
+const PRICING_SECTION_JSX = `<section id="pricing" className="nx-pricing"><h2>Pricing</h2><div className="nx-pricing-grid"><article className="nx-pricing-card"><h3>Starter</h3><p className="nx-price">$0<span>/mo</span></p><p>For trying things out</p></article><article className="nx-pricing-card featured"><h3>Pro</h3><p className="nx-price">$12<span>/mo</span></p><p>For growing teams</p></article><article className="nx-pricing-card"><h3>Team</h3><p className="nx-price">$29<span>/mo</span></p><p>For companies</p></article></div><p className="nx-sample-note">Sample pricing — replace with your plans.</p></section>
     `;
 
-const PRICING_SECTION_HTML = `<section id="pricing" class="nx-pricing"><h2>Pricing</h2><div class="nx-pricing-grid"><article class="nx-pricing-card"><h3>Starter</h3><p class="nx-price">$0<span>/mo</span></p><p>For trying things out</p></article><article class="nx-pricing-card featured"><h3>Pro</h3><p class="nx-price">$12<span>/mo</span></p><p>For growing teams</p></article><article class="nx-pricing-card"><h3>Team</h3><p class="nx-price">$29<span>/mo</span></p><p>For companies</p></article></div></section>
+const PRICING_SECTION_HTML = `<section id="pricing" class="nx-pricing"><h2>Pricing</h2><div class="nx-pricing-grid"><article class="nx-pricing-card"><h3>Starter</h3><p class="nx-price">$0<span>/mo</span></p><p>For trying things out</p></article><article class="nx-pricing-card featured"><h3>Pro</h3><p class="nx-price">$12<span>/mo</span></p><p>For growing teams</p></article><article class="nx-pricing-card"><h3>Team</h3><p class="nx-price">$29<span>/mo</span></p><p>For companies</p></article></div><p class="nx-sample-note">Sample pricing — replace with your plans.</p></section>
 `;
 
 function calculatorComponent(): string {
@@ -674,11 +680,63 @@ type HistoryEntry = { expression: string; result: string };
 const KEYS = ["C", "(", ")", "÷", "7", "8", "9", "×", "4", "5", "6", "−", "1", "2", "3", "+", "⌫", "0", ".", "="];
 
 function evaluateExpression(expression: string): string {
-  const normalized = expression.replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-").replace(/,/g, "");
-  if (!normalized || !/^[0-9+\\-*/.() ]+$/.test(normalized)) return "Error";
+  // Safe recursive-descent parser. The preview CSP has no 'unsafe-eval', so
+  // dynamic code execution would throw in a real browser — never use it here.
+  const normalized = expression.replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-").replace(/,/g, "").replace(/\\s+/g, "");
+  if (!normalized || !/^[0-9+\\-*/.()]+$/.test(normalized)) return "Error";
+  let pos = 0;
+  const peek = () => normalized[pos] || "";
+  const parseNumber = (): number => {
+    const start = pos;
+    let dots = 0;
+    while (pos < normalized.length && /[0-9.]/.test(normalized[pos])) {
+      if (normalized[pos] === ".") dots += 1;
+      pos += 1;
+    }
+    if (pos === start || dots > 1) throw new Error("bad number");
+    const value = Number(normalized.slice(start, pos));
+    if (!Number.isFinite(value)) throw new Error("bad number");
+    return value;
+  };
+  const parseFactor = (): number => {
+    if (peek() === "(") {
+      pos += 1;
+      const value = parseExpression();
+      if (peek() !== ")") throw new Error("missing closing paren");
+      pos += 1;
+      return value;
+    }
+    if (peek() === "-") { pos += 1; return -parseFactor(); }
+    if (peek() === "+") { pos += 1; return parseFactor(); }
+    return parseNumber();
+  };
+  const parseTerm = (): number => {
+    let value = parseFactor();
+    while (peek() === "*" || peek() === "/") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseFactor();
+      if (op === "*") value *= rhs;
+      else {
+        if (rhs === 0) throw new Error("divide by zero");
+        value /= rhs;
+      }
+    }
+    return value;
+  };
+  const parseExpression = (): number => {
+    let value = parseTerm();
+    while (peek() === "+" || peek() === "-") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseTerm();
+      value = op === "+" ? value + rhs : value - rhs;
+    }
+    return value;
+  };
   try {
-    const value = Function("return (" + normalized + ")")() as unknown;
-    if (typeof value !== "number" || !Number.isFinite(value)) return "Error";
+    const value = parseExpression();
+    if (pos !== normalized.length || !Number.isFinite(value)) return "Error";
     return String(Math.round(value * 10000000000) / 10000000000);
   } catch {
     return "Error";
@@ -726,7 +784,7 @@ export default function App() {
       const isDigit = /[0-9.]/.test(key);
       if (current === "Error") next = isDigit ? key : "0";
       else if (justEvaluatedRef.current) next = isDigit ? key : current + key;
-      else if (current === "0") next = key === "." ? "0." : isDigit ? key : current + key;
+      else if (current === "0") next = key === "." ? "0." : isDigit ? key : key === "(" ? "(" : current + key;
       else next = current + key;
     }
     displayRef.current = next;
@@ -849,6 +907,7 @@ export default function App() {
               </article>
             ))}
           </div>
+          <p className="land-sample-note">Sample plans — replace prices and features with your own.</p>
         </section>
         <section id="contact" className="land-section land-contact">
           <h2>Talk to us</h2>
@@ -887,6 +946,7 @@ export default function App() {
         </section>
         <section id="work" className="pf-section">
           <h2>Selected work</h2>
+          <p className="pf-sample-note">Sample projects — replace them with your work in src/data.ts.</p>
           <div className="pf-grid">
             {projects.map((project) => (
               <article key={project.title} className="pf-card">
@@ -929,6 +989,19 @@ function kindReadme(input: { name: string; description: string; stack: Supported
   return "# " + input.name + "\n\n" + input.description + "\n\nA " + APP_KIND_LABELS[kind] + " app generated by the NEXLY built-in generator (" + input.stack.toUpperCase() + " stack).\n\n## Features\n\n" + spec.coreFeatures.map((f) => "- " + f).join("\n") + "\n\n## Development\n\n" + stackLine + "\n\n## Database\n\nA Supabase/PostgreSQL migration with Row Level Security is included at supabase/schema.sql.\n";
 }
 
+const KIND_PORTFOLIO_PROJECTS = [
+  { title: "Flagship project", description: "The headline build — end to end, from first sketch to shipped product.", tag: "Featured" },
+  { title: "Client dashboard", description: "A data-rich interface that turns raw numbers into daily decisions.", tag: "Product" },
+  { title: "Brand & web experience", description: "Identity, site, and launch pages designed as one coherent story.", tag: "Design" },
+  { title: "Mobile-first product", description: "Built for small screens first, then scaled up gracefully.", tag: "Mobile" },
+];
+
+const KIND_TODO_SEEDS = [
+  { id: "seed-1", title: "Add your first task above", done: false },
+  { id: "seed-2", title: "Try completing a task — tick its checkbox", done: false },
+  { id: "seed-3", title: "This one is already done (example)", done: true },
+];
+
 function kindDataContent(kind: Exclude<AppKind, "dashboard">, input: { name: string; description: string }, slug: string, spec: SpecObject): string {
   const base: Record<string, unknown> = {
     name: input.name,
@@ -941,20 +1014,11 @@ function kindDataContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
     return "export const config = " + JSON.stringify(base, null, 2) + ";\n";
   }
   if (kind === "portfolio") {
-    const projects = [
-      { title: "Flagship project", description: "The headline build — end to end, from first sketch to shipped product.", tag: "Featured" },
-      { title: "Client dashboard", description: "A data-rich interface that turns raw numbers into daily decisions.", tag: "Product" },
-      { title: "Brand & web experience", description: "Identity, site, and launch pages designed as one coherent story.", tag: "Design" },
-      { title: "Mobile-first product", description: "Built for small screens first, then scaled up gracefully.", tag: "Mobile" },
-    ];
+    const projects = KIND_PORTFOLIO_PROJECTS;
     return "export const config = " + JSON.stringify(base, null, 2) + ";\n\nexport const projects = " + JSON.stringify(projects, null, 2) + ";\n";
   }
   if (kind === "todo") {
-    const initialTasks = [
-      { id: "seed-1", title: "Add your first task above", done: false },
-      { id: "seed-2", title: "Try completing a task — tick its checkbox", done: false },
-      { id: "seed-3", title: "This one is already done (example)", done: true },
-    ];
+    const initialTasks = KIND_TODO_SEEDS;
     return "export type TodoTask = { id: string; title: string; done: boolean };\n\nexport const config = " + JSON.stringify(base, null, 2) + ";\n\nexport const initialTasks: TodoTask[] = " + JSON.stringify(initialTasks, null, 2) + ";\n";
   }
   if (kind === "crud") {
@@ -1117,6 +1181,7 @@ export default function App() {
           <div className="crud-stat"><span>Total value</span><strong>{"$" + totalValue.toLocaleString()}</strong></div>
         </section>
         <section className="crud-card">
+          <p className="crud-sample-note">Sample records below — placeholders showing the layout. Edit or delete them.</p>
           <div className="crud-toolbar">
             <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search records..." aria-label="Search records" />
             <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} aria-label="Filter by status">
@@ -1215,7 +1280,7 @@ export default function App() {
           <div><h1>{config.name}</h1><p>{config.description}</p></div>
         </header>
         <section className="form-card">
-          {sent && <p className="form-success">Thanks — your message was received. We usually reply within one business day.</p>}
+          {sent && <p className="form-success">Thanks — noted. (Demo form: messages are saved only in this browser.)</p>}
           <form className="form-grid" onSubmit={submit} noValidate>
             <div className="form-field">
               <label htmlFor="f-name">Your name</label>
@@ -1265,6 +1330,69 @@ export default function App() {
 `;
 }
 
+const HTML_CALC_EVALUATOR = `function evaluateExpression(expr) {
+  const normalized = expr.replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-").replace(/,/g, "").replace(/\\s+/g, "");
+  if (!normalized || !/^[0-9+\\-*/.()]+$/.test(normalized)) return "Error";
+  let pos = 0;
+  const peek = () => normalized[pos] || "";
+  const parseNumber = () => {
+    const start = pos;
+    let dots = 0;
+    while (pos < normalized.length && /[0-9.]/.test(normalized[pos])) {
+      if (normalized[pos] === ".") dots += 1;
+      pos += 1;
+    }
+    if (pos === start || dots > 1) throw new Error("bad number");
+    const value = Number(normalized.slice(start, pos));
+    if (!Number.isFinite(value)) throw new Error("bad number");
+    return value;
+  };
+  const parseFactor = () => {
+    if (peek() === "(") {
+      pos += 1;
+      const value = parseExpression();
+      if (peek() !== ")") throw new Error("missing closing paren");
+      pos += 1;
+      return value;
+    }
+    if (peek() === "-") { pos += 1; return -parseFactor(); }
+    if (peek() === "+") { pos += 1; return parseFactor(); }
+    return parseNumber();
+  };
+  const parseTerm = () => {
+    let value = parseFactor();
+    while (peek() === "*" || peek() === "/") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseFactor();
+      if (op === "*") value *= rhs;
+      else {
+        if (rhs === 0) throw new Error("divide by zero");
+        value /= rhs;
+      }
+    }
+    return value;
+  };
+  const parseExpression = () => {
+    let value = parseTerm();
+    while (peek() === "+" || peek() === "-") {
+      const op = normalized[pos];
+      pos += 1;
+      const rhs = parseTerm();
+      value = op === "+" ? value + rhs : value - rhs;
+    }
+    return value;
+  };
+  try {
+    const value = parseExpression();
+    if (pos !== normalized.length || !Number.isFinite(value)) return "Error";
+    return String(Math.round(value * 10000000000) / 10000000000);
+  } catch {
+    return "Error";
+  }
+}
+`;
+
 const HTML_ESC_JS = "const esc = (text) => String(text).replace(/[&<>\"']/g, (ch) => ({ \"&\": \"&amp;\", \"<\": \"&lt;\", \">\": \"&gt;\", '\"': \"&quot;\", \"'\": \"&#39;\" }[ch]));\n";
 
 function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: string; description: string }, slug: string, spec: SpecObject): { html: string; js: string } {
@@ -1292,11 +1420,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
       "const displayEl = document.getElementById(\"calc-display\");\nconst expressionEl = document.getElementById(\"calc-expression\");\n" +
       "document.getElementById(\"calc-name\").textContent = APP_NAME;\n" +
       "document.getElementById(\"calc-mark\").textContent = (APP_NAME.charAt(0) || \"C\").toUpperCase();\n" +
-      "function evaluateExpression(expr) {\n" +
-      "  const normalized = expr.replace(/×/g, \"*\").replace(/÷/g, \"/\").replace(/−/g, \"-\").replace(/,/g, \"\");\n" +
-      "  if (!normalized || !/^[0-9+\\-*/.() ]+$/.test(normalized)) return \"Error\";\n" +
-      "  try { const value = Function(\"return (\" + normalized + \")\")(); if (typeof value !== \"number\" || !Number.isFinite(value)) return \"Error\"; return String(Math.round(value * 10000000000) / 10000000000); } catch { return \"Error\"; }\n" +
-      "}\n" +
+      HTML_CALC_EVALUATOR +
       "function renderHistory() {\n" +
       "  const wrap = document.getElementById(\"calc-history-wrap\");\n  const list = document.getElementById(\"calc-history\");\n" +
       "  wrap.style.display = history.length ? \"block\" : \"none\";\n" +
@@ -1311,7 +1435,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
       "  const isDigit = /[0-9.]/.test(key);\n" +
       "  if (display === \"Error\") display = isDigit ? key : \"0\";\n" +
       "  else if (justEvaluated) display = isDigit ? key : display + key;\n" +
-      "  else if (display === \"0\") display = key === \".\" ? \"0.\" : isDigit ? key : display + key;\n" +
+      "  else if (display === \"0\") display = key === \".\" ? \"0.\" : isDigit ? key : key === \"(\" ? \"(\" : display + key;\n" +
       "  else display = display + key;\n" +
       "  justEvaluated = false; render();\n" +
       "}\n" +
@@ -1333,11 +1457,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
       "<ul class=\"todo-list\" id=\"todo-list\"></ul><p class=\"todo-empty\" id=\"todo-empty\" style=\"display:none\"></p>" +
       "<div class=\"todo-foot\"><span id=\"todo-foot-count\"></span><button type=\"button\" class=\"todo-clear\" id=\"todo-clear\" style=\"display:none\">Clear completed</button></div>" +
       "</section></div></main>" + foot;
-    const initialTasks = [
-      { id: "seed-1", title: "Add your first task above", done: false },
-      { id: "seed-2", title: "Try completing a task — tick its checkbox", done: false },
-      { id: "seed-3", title: "This one is already done (example)", done: true },
-    ];
+    const initialTasks = KIND_TODO_SEEDS;
     const js = "const STORAGE_KEY = " + storageKey + ";\n" +
       "const APP_NAME = " + JSON.stringify(input.name) + ";\n" +
       "const INITIAL_TASKS = " + JSON.stringify(initialTasks) + ";\n" +
@@ -1374,6 +1494,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
       "<header class=\"crud-head\"><span class=\"crud-mark\" id=\"crud-mark\">R</span><div><h1>" + name + "</h1><p>" + desc + "</p></div></header>" +
       "<section class=\"crud-stats\"><div class=\"crud-stat\"><span>Total records</span><strong id=\"crud-stat-total\">0</strong></div><div class=\"crud-stat\"><span>Active</span><strong id=\"crud-stat-active\">0</strong></div><div class=\"crud-stat\"><span>Total value</span><strong id=\"crud-stat-value\">$0</strong></div></section>" +
       "<section class=\"crud-card\">" +
+      "<p class=\"crud-sample-note\">Sample records below — placeholders showing the layout. Edit or delete them.</p>" +
       "<div class=\"crud-toolbar\"><input id=\"crud-search\" placeholder=\"Search records...\" aria-label=\"Search records\"/><select id=\"crud-filter\" aria-label=\"Filter by status\"><option>All</option><option>Active</option><option>Completed</option><option>On Hold</option></select></div>" +
       "<div class=\"crud-table-wrap\"><table class=\"crud-table\"><thead><tr><th>Title</th><th>Category</th><th>Status</th><th>Value</th><th>Created</th><th>Actions</th></tr></thead><tbody id=\"crud-rows\"></tbody></table></div>" +
       "<p class=\"crud-empty\" id=\"crud-empty\" style=\"display:none\">No records match. Add one below.</p>" +
@@ -1422,7 +1543,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
       "<main class=\"form-shell\"><div class=\"form-wrap\">" +
       "<header class=\"form-head\"><span class=\"form-mark\" id=\"form-mark\">F</span><div><h1>" + name + "</h1><p>" + desc + "</p></div></header>" +
       "<section class=\"form-card\">" +
-      "<p class=\"form-success\" id=\"form-success\" style=\"display:none\">Thanks — your message was received. We usually reply within one business day.</p>" +
+      "<p class=\"form-success\" id=\"form-success\" style=\"display:none\">Thanks — noted. (Demo form: messages are saved only in this browser.)</p>" +
       "<form class=\"form-grid\" id=\"contact-form\" novalidate>" +
       "<div class=\"form-field\"><label for=\"f-name\">Your name</label><input id=\"f-name\" placeholder=\"Jane Cooper\"/><p class=\"form-error\" id=\"err-name\" style=\"display:none\"></p></div>" +
       "<div class=\"form-field\"><label for=\"f-email\">Email</label><input id=\"f-email\" type=\"email\" placeholder=\"jane@example.com\"/><p class=\"form-error\" id=\"err-email\" style=\"display:none\"></p></div>" +
@@ -1479,7 +1600,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
       "<article class=\"land-card\"><h3>Starter</h3><p class=\"land-price\">$0<span>/mo</span></p><p>For trying things out</p><ul><li>Core features</li><li>Community support</li><li>1 project</li></ul></article>" +
       "<article class=\"land-card land-featured\"><span class=\"land-pop\">Most popular</span><h3>Pro</h3><p class=\"land-price\">$12<span>/mo</span></p><p>For growing teams</p><ul><li>Everything in Starter</li><li>Priority support</li><li>Unlimited projects</li></ul></article>" +
       "<article class=\"land-card\"><h3>Team</h3><p class=\"land-price\">$29<span>/mo</span></p><p>For companies</p><ul><li>Everything in Pro</li><li>SSO and audit logs</li><li>Dedicated manager</li></ul></article>" +
-      "</div></section>" +
+      "</div><p class=\"land-sample-note\">Sample plans — replace prices and features with your own.</p></section>" +
       "<section id=\"contact\" class=\"land-section land-contact\"><h2>Talk to us</h2><p>" + desc + "</p><a class=\"land-btn land-btn-primary\" href=\"mailto:hello@" + slug + ".example\">Say hello</a></section>" +
       "</main>" +
       "<footer class=\"land-foot\"><span>© <span data-year></span> " + name + "</span><span>Built with NEXLY</span></footer>" +
@@ -1489,12 +1610,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
   }
 
   // portfolio
-  const portfolioProjects = [
-    { title: "Flagship project", description: "The headline build — end to end, from first sketch to shipped product.", tag: "Featured" },
-    { title: "Client dashboard", description: "A data-rich interface that turns raw numbers into daily decisions.", tag: "Product" },
-    { title: "Brand & web experience", description: "Identity, site, and launch pages designed as one coherent story.", tag: "Design" },
-    { title: "Mobile-first product", description: "Built for small screens first, then scaled up gracefully.", tag: "Mobile" },
-  ];
+  const portfolioProjects = KIND_PORTFOLIO_PROJECTS;
   const projectCards = portfolioProjects.map((p) => "<article class=\"pf-card\"><span class=\"pf-tag\">" + escapeHtml(p.tag) + "</span><h3>" + escapeHtml(p.title) + "</h3><p>" + escapeHtml(p.description) + "</p></article>").join("");
   const chips = spec.coreFeatures.slice(0, 4).map((f) => "<span class=\"pf-chip\">" + escapeHtml(f) + "</span>").join("");
   const skills = spec.coreFeatures.map((f) => "<li>" + escapeHtml(f) + "</li>").join("");
@@ -1503,7 +1619,7 @@ function htmlKindContent(kind: Exclude<AppKind, "dashboard">, input: { name: str
     "<header class=\"pf-nav\"><a class=\"pf-brand\" href=\"#top\"><span class=\"pf-mark\">" + escapeHtml(input.name.charAt(0).toUpperCase() || "P") + "</span>" + name + "</a><nav><a href=\"#work\">Work</a><a href=\"#about\">About</a><a href=\"#contact\">Contact</a></nav><a class=\"pf-btn\" href=\"#contact\">Hire me</a></header>" +
     "<main id=\"top\">" +
     "<section class=\"pf-hero\"><p class=\"pf-eyebrow\">Portfolio</p><h1>" + name + "</h1><p class=\"pf-lead\">" + desc + "</p><div class=\"pf-chips\">" + chips + "</div><a class=\"pf-btn pf-btn-primary\" href=\"#work\">View my work</a></section>" +
-    "<section id=\"work\" class=\"pf-section\"><h2>Selected work</h2><div class=\"pf-grid\">" + projectCards + "</div></section>" +
+    "<section id=\"work\" class=\"pf-section\"><h2>Selected work</h2><p class=\"pf-sample-note\">Sample projects — replace them with your work.</p><div class=\"pf-grid\">" + projectCards + "</div></section>" +
     "<section id=\"about\" class=\"pf-section\"><h2>About</h2><p>" + desc + "</p><ul class=\"pf-skills\">" + skills + "</ul></section>" +
     "<section id=\"contact\" class=\"pf-section pf-contact\"><h2>Contact</h2><p>Have a project in mind? Send a message and I will get back to you.</p>" +
     "<form id=\"pf-form\"><input required type=\"text\" placeholder=\"Your name\" aria-label=\"Your name\"/><input required type=\"email\" placeholder=\"Email\" aria-label=\"Email\"/><textarea required placeholder=\"Project details\" aria-label=\"Project details\" rows=\"4\"></textarea><button class=\"pf-btn pf-btn-primary\" type=\"submit\">Send message</button></form>" +

@@ -70,6 +70,10 @@ describe("app kind detection", () => {
     assert.equal(detectCreationRequest("build a portfolio website"), "portfolio");
     assert.equal(detectCreationRequest("landing page for my bakery"), "landing-page");
     assert.equal(detectCreationRequest("create a todo list app"), "todo");
+    assert.equal(detectCreationRequest("update the calculator app theme"), null, "edit requests must not trigger replacement");
+    assert.equal(detectCreationRequest("fix my todo app"), null);
+    assert.equal(detectCreationRequest("change the landing page headline"), null);
+    assert.equal(detectAppKind("analytics dashboard with a contact form"), "dashboard", "dashboard intent beats an incidental form mention");
     assert.equal(detectCreationRequest("add a calculator feature to the dashboard"), null);
     assert.equal(detectCreationRequest("Create a multiplayer racing game with online matchmaking"), null);
     assert.equal(detectAppKind("an analytics dashboard"), "dashboard");
@@ -83,6 +87,7 @@ describe("requested applications are actually generated", () => {
   it("calculator: generates source files and a working calculator UI", { timeout: 60_000 }, async () => {
     const files = generateProjectFiles({ name: "Calc App", description: "A simple calculator website with history", stack: "react", instructions: [] });
     assert.ok(files["src/App.tsx"]?.includes("calc-display"), "calculator App.tsx generated");
+    assert.ok(!files["src/App.tsx"].includes("Function(") && !files["src/App.tsx"].includes("eval("), "calculator must not use Function()/eval() — the preview CSP blocks them in real browsers");
     const html = await bundleFiles(files, "react");
     const { dom, errors } = await openPreview(html);
     try {
@@ -92,12 +97,25 @@ describe("requested applications are actually generated", () => {
       const display = dom.window.document.querySelector(".calc-display")?.textContent?.trim();
       assert.equal(display, "56", "7 × 8 should compute to 56");
       assert.ok(bodyText(dom).includes("Recent calculations"), "history should record the calculation");
+      clickButton(dom, "C"); clickButton(dom, "("); clickButton(dom, "7"); clickButton(dom, "+"); clickButton(dom, "3"); clickButton(dom, ")"); clickButton(dom, "×"); clickButton(dom, "8"); clickButton(dom, "=");
+      await tick();
+      assert.equal(dom.window.document.querySelector(".calc-display")?.textContent?.trim(), "80", "(7+3)×8 should compute to 80");
+      clickButton(dom, "C"); clickButton(dom, "2"); clickButton(dom, "+"); clickButton(dom, "3"); clickButton(dom, "×"); clickButton(dom, "4"); clickButton(dom, "=");
+      await tick();
+      assert.equal(dom.window.document.querySelector(".calc-display")?.textContent?.trim(), "14", "2+3×4 should respect precedence");
+      clickButton(dom, "C"); clickButton(dom, "7"); clickButton(dom, "÷"); clickButton(dom, "0"); clickButton(dom, "=");
+      await tick();
+      assert.equal(dom.window.document.querySelector(".calc-display")?.textContent?.trim(), "Error", "division by zero should show Error");
+      clickButton(dom, "C"); clickButton(dom, "7"); clickButton(dom, "+"); clickButton(dom, "=");
+      await tick();
+      assert.equal(dom.window.document.querySelector(".calc-display")?.textContent?.trim(), "Error", "malformed expression should show Error");
     } finally { dom.window.close(); }
   });
 
   it("html calculator: generates and computes the same way", { timeout: 60_000 }, async () => {
     const files = generateProjectFiles({ name: "Calc HTML", description: "A simple calculator website", stack: "html", instructions: [] });
     assert.ok(files["app.js"]?.includes("evaluateExpression"), "html calculator logic generated");
+    assert.ok(!files["app.js"].includes("Function(") && !files["app.js"].includes("eval("), "html calculator must not use Function()/eval()");
     const html = await assembleStaticHtml(files, "html");
     const { dom, errors } = await openPreview(html);
     try {
@@ -118,6 +136,7 @@ describe("requested applications are actually generated", () => {
       assert.ok(text.includes("Alex Rivers"), "name should render");
       assert.ok(text.includes("Flagship project"), "seed project should render");
       assert.ok(text.includes("Selected work"), "work section should render");
+      assert.ok(text.includes("Sample projects"), "seed projects must be labeled as samples, not the user's real work");
     } finally { dom.window.close(); }
   });
 
@@ -131,6 +150,7 @@ describe("requested applications are actually generated", () => {
       const text = bodyText(dom);
       assert.ok(text.includes("Nova Studio"), "brand should render");
       assert.ok(text.includes("Pricing") && text.includes("$12"), "pricing plans should render");
+      assert.ok(text.includes("Sample plans"), "pricing must be labeled as sample plans");
     } finally { dom.window.close(); }
   });
 
@@ -163,7 +183,12 @@ describe("requested applications are actually generated", () => {
       assert.ok(bodyText(crud.dom).includes("Total records"), "crud stats should render");
     } finally { crud.dom.window.close(); }
 
+    assert.ok(crudFiles["src/App.tsx"].includes("Sample records"), "seed records must be labeled as samples");
     const formFiles = generateProjectFiles({ name: "Contact Us", description: "A contact form page", stack: "react", instructions: [] });
+    assert.ok(formFiles["src/App.tsx"].includes("(Demo form: messages are saved only in this browser.)"), "form success copy must not pretend a real submission");
+    const htmlFormFiles = generateProjectFiles({ name: "Contact Us", description: "A contact form page", stack: "html", instructions: [] });
+    assert.ok(Object.values(htmlFormFiles).join("\n").includes("(Demo form: messages are saved only in this browser.)"), "html form success copy must be honest");
+    assert.ok(!Object.values(htmlFormFiles).join("\n").includes("Function("), "no generated app may use Function()");
     const formHtml = await bundleFiles(formFiles, "react");
     const form = await openPreview(formHtml);
     try {
