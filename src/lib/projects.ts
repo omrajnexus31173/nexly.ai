@@ -109,7 +109,7 @@ export async function createCheckpoint(userId: string, projectId: string, label:
 }
 
 export async function restoreCheckpoint(userId: string, projectId: string, checkpointId: string) {
-  await getOwnedProject(userId, projectId);
+  const project = await getOwnedProject(userId, projectId);
   const [checkpoint] = await db
     .select()
     .from(projectCheckpoints)
@@ -120,7 +120,10 @@ export async function restoreCheckpoint(userId: string, projectId: string, check
   const map: Record<string, string> = {};
   for (const item of checkpoint.filesSnapshot) map[item.path] = item.content;
   await saveFileMap(projectId, map);
-  await db.update(projects).set({ updatedAt: new Date() }).where(eq(projects.id, projectId));
+  // Invalidate the stored preview artifact: bumping previewVersion makes the
+  // next preview request miss the artifact cache and rebuild from the
+  // restored files, instead of serving the pre-restore app.
+  await db.update(projects).set({ updatedAt: new Date(), previewVersion: project.previewVersion + 1 }).where(eq(projects.id, projectId));
   return checkpoint;
 }
 
