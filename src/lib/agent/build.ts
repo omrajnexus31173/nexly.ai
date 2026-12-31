@@ -58,7 +58,44 @@ async function writeIsolatedWorkspace(projectId: string, fileMap: Record<string,
   return root;
 }
 
-async function bundleReactWorkspace(root: string, stack: SupportedStack) {
+// Legacy scaffolds shipped two runtime bugs in the generated app:
+//  1. A server-side escapeHtml helper baked into JSX as runtime calls
+//     ({escapeHtml(item.title)}) — crashes with "escapeHtml is not defined".
+//  2. Runtime references to `category`, which only existed at scaffold time.
+// React already escapes text children, and every generated data.ts config
+// carries its category, so when a file exhibits either bug without defining
+// the name itself, repair it in the throwaway build workspace. Files that
+// define/import these names are left untouched.
+async function repairLegacyScaffoldBugs(root: string) {
+  const walk = async (dir: string): Promise<string[]> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    const out: string[] = [];
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === ".nexly-preview-output") continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...await walk(full));
+      else if (/\.(ts|tsx|js|jsx|mjs)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+  for (const file of await walk(root)) {
+    const source = await fs.readFile(file, "utf8").catch(() => null);
+    if (!source) continue;
+    let repaired = source;
+    if (source.includes("escapeHtml(") && !/function\s+escapeHtml|(?:const|let|var)\s+escapeHtml|import[^;\n]*escapeHtml/.test(source)) {
+      repaired = repaired.replace(/\{\s*escapeHtml\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*\}/g, "{$1}");
+    }
+    if (/\bcategory\s*===/.test(repaired) && !/(?:const|let|var)\s+category\b/.test(repaired) && /import\s*\{[^}]*\bconfig\b[^}]*\}\s*from/.test(repaired)) {
+      const imports = [...repaired.matchAll(/^import[\s\S]*?;$/gm)];
+      const insertAt = imports.length ? imports[imports.length - 1].index + imports[imports.length - 1][0].length : 0;
+      repaired = `${repaired.slice(0, insertAt)}\nconst category = config.category;\n${repaired.slice(insertAt)}`;
+    }
+    if (repaired !== source) await fs.writeFile(file, repaired, "utf8");
+  }
+}
+
+export async function bundleReactWorkspace(root: string, stack: SupportedStack) {
+  await repairLegacyScaffoldBugs(root);
   const entry = stack === "next" ? path.join(root, "app/page.tsx") : path.join(root, "src/main.tsx");
   let virtualEntry = entry;
   if (stack === "next") {
@@ -108,7 +145,7 @@ async function bundleReactWorkspace(root: string, stack: SupportedStack) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>NEXLY Live Preview</title><style>${css.replace(/<\/style>/gi, "<\\/style>")}</style></head><body><div id="root"></div><script>${inlineJavaScript(js)}</script></body></html>`;
 }
 
-async function assembleStaticHtml(fileMap: Record<string, string>, stack: SupportedStack): Promise<string> {
+export async function assembleStaticHtml(fileMap: Record<string, string>, stack: SupportedStack): Promise<string> {
   if (stack === "html") {
     let html = fileMap["index.html"] || "<!doctype html><html><body><h1>Preview not yet generated</h1></body></html>";
     const css = fileMap["styles.css"] ? `<style>${fileMap["styles.css"].replace(/<\/style>/gi, "<\\/style>")}</style>` : "";
