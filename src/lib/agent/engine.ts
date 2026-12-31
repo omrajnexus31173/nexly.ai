@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { projectInstructions, projects } from "@/db/schema";
 import { invokeModel, selectEligibleModels, summarizeProviderFailures, PROVIDER_ERROR_KIND_LABELS, type ChatMessage, type ProviderErrorKind, type ProviderFailureEntry } from "@/lib/ai/providers";
+import { classifyConversationalIntent, conversationalLocalResponse } from "@/lib/agent/intent";
 import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
 import { safeProjectPath } from "@/lib/security";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
@@ -90,8 +91,47 @@ export async function runAgentSession(input: {
     return { ok: false, message: selection.reason || "No eligible models available", events };
   }
 
+  const conversationalIntent = classifyConversationalIntent(prompt);
+  let providerFailureErrorEmitted = false;
+  const emitProviderFailureError = async (context: string): Promise<boolean> => {
+    const lines = summarizeProviderFailures(providerFailures);
+    if (!lines.length || providerFailureErrorEmitted) return providerFailureErrorEmitted;
+    providerFailureErrorEmitted = true;
+    await emit({ type: "error", message: `${context}\n${lines.join("\n")}` });
+    return true;
+  };
+
+  // Conversational turns (greetings, thanks, casual/general questions)
+  // are answered directly by a provider with NO tools offered — never
+  // routed through the project-inspection task framing below.
+  if (conversationalIntent) {
+    const converseMessages: ChatMessage[] = [
+      { role: "system", content: "You are NEXLY, a friendly AI assistant. The user is making casual conversation rather than requesting project work right now. Reply naturally and concisely to what they said. Do not mention project files, inspections, or internal details they did not ask about. If they ask a general question, answer it directly. Keep the reply warm and brief unless more detail is genuinely needed." },
+      { role: "user", content: prompt },
+    ];
+    for (const candidate of candidates) {
+      if (candidate.provider === "local") continue;
+      modelLabel = candidate.label;
+      lastCandidateId = candidate.id;
+      await emit({ type: "model", message: `Selected ${candidate.label}${fallbackFrom ? ` (fallback from ${fallbackFrom})` : ""}` });
+      try {
+        const providerResponse = await invokeModel(userId, projectId, candidate, converseMessages, []);
+        if (providerResponse.text.trim()) { responseText = providerResponse.text; break; }
+      } catch (error) {
+        const kind = (error as { providerErrorKind?: ProviderErrorKind })?.providerErrorKind || "unknown";
+        providerFailures.push({ modelId: candidate.id, label: candidate.label, kind });
+        fallbackFrom = fallbackFrom || candidate.id;
+        await emit({ type: "fallback", message: `${candidate.label} failed (${PROVIDER_ERROR_KIND_LABELS[kind]}). Switching to next eligible model.` });
+      }
+    }
+    if (!responseText) {
+      responseText = conversationalLocalResponse(conversationalIntent.category);
+      modelLabel = `NEXLY Local Architect (conversational fallback from ${fallbackFrom || "external provider"})`;
+      await emitProviderFailureError("External providers failed — this answer was produced by NEXLY Local Architect instead:");
+    }
+    await emit({ type: "final", message: responseText });
   // Plan mode with local architect works deterministically and never touches source files.
-  if (candidates[0].provider === "local" && mode === "plan") {
+  } else if (candidates[0].provider === "local" && mode === "plan") {
     const newSpec = createSpecification({ name: project.name, description: `${project.description}. Additional requirements: ${prompt}`, stack: (project.stack || "react") as "react" | "html" | "next" | "node", instructions: activeInstructions.map((i) => i.content) });
     const newPlan = createDevelopmentPlan(newSpec);
     await db.update(projects).set({ specification: newSpec as unknown as Record<string, unknown>, plan: newPlan, updatedAt: new Date() }).where(eq(projects.id, project.id));
@@ -225,16 +265,6 @@ export async function runAgentSession(input: {
       if (fallbackFrom) responseText += `\n\nNote: ${fallbackFrom} failed during this session, so the result above may be incomplete.`;
     }
     const failureLines = summarizeProviderFailures(providerFailures);
-    // Exactly one classified error event per session when external
-    // failures occurred — attributed to the external providers only,
-    // never to the local fallback that may have answered instead.
-    let providerFailureErrorEmitted = false;
-    const emitProviderFailureError = async (context: string): Promise<boolean> => {
-      if (!failureLines.length || providerFailureErrorEmitted) return providerFailureErrorEmitted;
-      providerFailureErrorEmitted = true;
-      await emit({ type: "error", message: `${context}\n${failureLines.join("\n")}` });
-      return true;
-    };
     if (mode === "build" && !changedPaths.size && responseText) {
       responseText = "I did not change any project files and no verified build ran, so I cannot confirm this request was completed. If you expected a new app or edit, ask again, check the selected model and budget in Settings, or use a built-in app type (calculator, landing page, portfolio, to-do list, dashboard, CRUD records, forms).\n\n" + responseText + (failureLines.length ? `\n\nProvider failures:\n${failureLines.join("\n")}` : "");
       await emitProviderFailureError("External provider failures (no verified build ran):");
