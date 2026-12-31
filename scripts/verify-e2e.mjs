@@ -84,7 +84,7 @@ try {
   assert.equal(workspacePage.status, 200);
   assert.match(workspacePage.text, /New Chat/);
   assert.match(workspacePage.text, /Chats/);
-  assert.match(workspacePage.text, />Plan</);
+  assert.match(workspacePage.text, /> Plan</);
   assert.match(workspacePage.text, /Preview/);
   const dashboardPage = await req(`/dashboard`, { cookie: cookieA });
   assert.equal(dashboardPage.status, 200);
