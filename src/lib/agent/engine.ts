@@ -136,7 +136,7 @@ export async function runAgentSession(input: {
       : "Preview is ready in the Live Preview tab.";
     responseText = result.status === "success"
       ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged files: ${[...changedPaths].join(", ") || "build verification only"}.\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
-      : `Build failed during isolated compilation. Diagnostics:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo successful preview was published. Inspect the Terminal panel.`;
+      : `The build failed. Problems found:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo preview was made. See "Build details" under the preview.`;
     modelLabel = "NEXLY Local Architect";
     await emit({ type: "final", message: responseText });
   } else if (candidates[0].provider === "local" && mode === "chat") {
