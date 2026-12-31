@@ -7,7 +7,6 @@ import {
   Bot,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   Code2,
   Download,
   ExternalLink,
@@ -16,7 +15,6 @@ import {
   FileDiff,
   FilePlus2,
   FileText,
-  FolderTree,
   GitBranch,
   History,
   Image as ImageIcon,
@@ -28,6 +26,7 @@ import {
   Monitor,
   MoreHorizontal,
   Paperclip,
+  PanelLeft,
   Pin,
   Play,
   Plus,
@@ -101,8 +100,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [selectedPath, setSelectedPath] = useState(initialBundle.files[0]?.path || "");
   const [draftContent, setDraftContent] = useState(initialBundle.files[0]?.content || "");
   const [dirty, setDirty] = useState(false);
-  const [rightTab, setRightTab] = useState<"preview" | "code" | "files">("preview");
-  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat" | "files" | "menu">("chat");
+  const [rightTab, setRightTab] = useState<"preview" | "code">("preview");
+  const [mobileTab, setMobileTab] = useState<"preview" | "code" | "chat">("chat");
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
   const [previewHtml, setPreviewHtml] = useState<string>("");
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -202,11 +202,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const latestBuild = bundle.builds[0];
   const latestBuildFailed = latestBuild?.status === "failed";
   const latestBuildId = latestBuild?.id;
-  const diagVisible = diagOpen || (latestBuildFailed && diagDismissedId !== latestBuildId);
-  function toggleDiag() {
-    if (diagVisible) { setDiagOpen(false); if (latestBuildFailed && latestBuildId) setDiagDismissedId(latestBuildId); }
-    else { setDiagDismissedId(null); setDiagOpen(true); }
-  }
+  // Build details stay hidden by default: failures surface as a slim banner
+  // and raw logs live only inside the collapsible details panel.
 
   type ChangeRow = { key: string; path: string; kind: "modified" | "added" | "deleted" | "unchanged"; before: string; after: string; added: number; removed: number };
   const changesData = useMemo(() => {
@@ -259,7 +256,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const pinnedProjects = filteredProjects.filter((p) => p.isPinned);
   const filteredConversations = sortedConversations.filter((c) => c.title.toLowerCase().includes(navQuery.toLowerCase()));
 
-  function openRight(tab: "preview" | "code" | "files") {
+  function openRight(tab: "preview" | "code") {
     setRightTab(tab);
     setMobileTab(tab);
   }
@@ -315,7 +312,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       if (!res.ok) throw new Error(data.error || "Build failed");
       await refreshBundle();
       if (data.result.status === "success") { setPreviewNonce((n) => n + 1); loadPreview(); notify(`Build verified · preview v${data.result.previewVersion}`); }
-      else notify("Build failed — inspect Terminal diagnostics", true);
+      else notify("Build failed — open Build details under the preview", true);
     } catch (err) { notify(err instanceof Error ? err.message : "Build failed", true); }
     finally { setBuilding(false); }
   }
@@ -515,9 +512,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     finally { setAssetBusy(null); }
   }
 
-  function selectMobileTab(tab: "preview" | "code" | "chat" | "files" | "menu") {
+  function selectMobileTab(tab: "preview" | "code" | "chat") {
     setMobileTab(tab);
-    if (tab !== "chat" && tab !== "menu") setRightTab(tab);
+    if (tab !== "chat") setRightTab(tab);
   }
 
   const activityEvents = agentEvents.filter((e) => e.type !== "final" && e.type !== "delta");
@@ -532,6 +529,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   return <div className={`ws-shell ${resizing ? "resizing" : ""}`} style={{ ["--ws-preview" as string]: `${previewWidth}px` }}>
     <header className="ws-topbar ws-topbar-dark">
       <div className="flex min-w-0 items-center gap-2.5">
+        <button className="nx-button sm ghost" style={{ padding: "7px 8px" }} onClick={() => setDrawerOpen((v) => !v)} title="Projects & chats" aria-label="Toggle projects and chats panel" aria-expanded={drawerOpen}><PanelLeft size={16} /></button>
         <Brand compact href="/dashboard" />
         <span className="hidden h-5 w-px sm:block" style={{ background: "rgba(255,255,255,.14)" }} aria-hidden="true" />
         <div className="flex min-w-0 items-center gap-1.5">
@@ -559,16 +557,17 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     </header>
 
     <div className="ws-mobile-tabs">
-      {([["menu", Layers, "Menu"], ["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"], ["files", FolderTree, "Files"]] as const).map(([id, Icon, label]) => (
+      {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"]] as const).map(([id, Icon, label]) => (
         <button key={id} onClick={() => selectMobileTab(id)} className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[11.5px] font-bold" style={{ color: mobileTab === id ? "var(--brand)" : "var(--muted)", borderBottom: mobileTab === id ? "2px solid var(--brand)" : "2px solid transparent" }} aria-label={label}>
           <Icon size={14} /><span className="ws-hide-mobile">{label}</span>
         </button>
       ))}
     </div>
 
+    {drawerOpen && <button className="ws-drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-label="Close projects and chats panel" />}
     <div className="ws-main" data-mobile-view={mobileTab}>
-      {/* ── LEFT: menu (projects, chats, account) ── */}
-      <aside className="ws-left ws-nav">
+      {/* ── LEFT: slide-over drawer (projects, chats, account) ── */}
+      <aside className={`ws-left ws-nav ${drawerOpen ? "open" : ""}`}>
         <div className="ws-nav-head">
           <div className="grid grid-cols-2 gap-2">
             <button className="nx-button primary sm justify-center" onClick={newChat}><Plus size={14} /> New Chat</button>
@@ -606,7 +605,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           <div className="ws-nav-label mt-3">Chats · this project</div>
           {filteredConversations.map((c) => (
             <div key={c.id} className={`ws-nav-row ${c.id === activeConversationId ? "active" : ""}`}>
-              <button onClick={() => { setActiveConversationId(c.id); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+              <button onClick={() => { setActiveConversationId(c.id); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); setDrawerOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
                 <MessageSquare size={13} className="shrink-0" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[12px] font-semibold">{c.title}</span>
@@ -755,7 +754,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Describe your plan…" : mode === "build" ? "Describe what to change…" : "Ask a question…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} aria-label="Message NEXLY" />
             {agentBusy
               ? <button className="nx-button danger" style={{ padding: "10px 12px" }} onClick={stopAgent} title="Stop generation" aria-label="Stop generation"><Square size={15} /></button>
-              : <button className="nx-button primary" style={{ padding: "10px 13px" }} disabled={!prompt.trim()} onClick={() => sendAgent()} title="Send prompt" aria-label="Send prompt"><Send size={15} /></button>}
+              : <button className="nx-button primary" style={{ padding: "10px 16px" }} disabled={!prompt.trim()} onClick={() => sendAgent()} title={mode === "build" ? "Build your app" : "Send prompt"} aria-label={mode === "build" ? "Build" : "Send prompt"}>{mode === "build" ? <><Zap size={15} /> Build</> : <Send size={15} />}</button>}
           </div>
           <div className="flex flex-wrap items-center gap-2 text-[10.5px] nx-muted">
             <label className="flex items-center gap-1.5">Model
@@ -773,8 +772,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         <div className="ws-right-toolbar">
           <div className="ws-seg" role="tablist" aria-label="Workspace view">
             <button className={rightTab === "preview" ? "active" : ""} onClick={() => openRight("preview")} role="tab" aria-selected={rightTab === "preview"}><Eye size={13} /> Preview</button>
-            <button className={rightTab === "code" ? "active" : ""} onClick={() => openRight("code")} role="tab" aria-selected={rightTab === "code"}><Code2 size={13} /> Code</button>
-            <button className={rightTab === "files" ? "active" : ""} onClick={() => openRight("files")} role="tab" aria-selected={rightTab === "files"}><FolderTree size={13} /> Files{lastChangedPaths.length ? <span className="nx-pill warning" style={{ padding: "0 6px", fontSize: 9.5 }}>{lastChangedPaths.length}</span> : null}</button>
+            <button className={rightTab === "code" ? "active" : ""} onClick={() => openRight("code")} role="tab" aria-selected={rightTab === "code"}><Code2 size={13} /> Code{lastChangedPaths.length ? <span className="nx-pill warning" style={{ padding: "0 6px", fontSize: 9.5 }}>{lastChangedPaths.length}</span> : null}</button>
           </div>
           <div className="flex items-center gap-1.5">
             {rightTab === "preview" && <>
@@ -783,10 +781,18 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               <button className="nx-button sm" onClick={() => { setPreviewNonce((n) => n + 1); loadPreview(); }} title="Refresh preview" disabled={previewLoading} aria-label="Refresh preview">{previewLoading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}</button>
               <a href={`/api/preview/${bundle.project.id}`} target="_blank" rel="noreferrer" className="nx-button sm" title="Open preview in a new tab" aria-label="Open preview in a new tab"><ExternalLink size={13} /></a>
             </>}
-            <button className="nx-button sm" onClick={runBuild} disabled={building} title="Run build"><Play size={13} /> <span className="ws-hide-mobile">{building ? "Building" : "Build"}</span></button>
-            {latestBuildFailed && <button className="nx-pill error" onClick={toggleDiag} title="Build details">Build failed</button>}
+            <button className={`nx-button sm ${diagOpen ? "primary" : ""}`} onClick={() => { setDiagOpen((v) => !v); setDiagDismissedId(null); }} title="Build details" aria-expanded={diagOpen}><ListChecks size={13} /> <span className="ws-hide-mobile">Details</span></button>
+            <button className="nx-button sm primary" onClick={runBuild} disabled={building} title="Run build"><Play size={13} /> <span className="ws-hide-mobile">{building ? "Building" : "Build"}</span></button>
           </div>
         </div>
+
+        {latestBuildFailed && diagDismissedId !== latestBuildId && !diagOpen && (
+          <div className="ws-fail-banner" role="alert">
+            <span className="flex-1">Build failed — the app did not compile.</span>
+            <button onClick={() => { setDiagDismissedId(null); setDiagOpen(true); }}>View details</button>
+            <button onClick={() => latestBuildId && setDiagDismissedId(latestBuildId)} aria-label="Dismiss build failure notice"><X size={13} /></button>
+          </div>
+        )}
 
         {rightTab === "preview" && (
           <div className="flex min-h-0 flex-1 flex-col">
@@ -813,28 +819,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         )}
 
         {rightTab === "code" && (
-          <div className="ws-code-area">
-            {selectedPath ? <>
-              <div className="ws-code-top">
-                <div className="flex items-center gap-2">
-                  <FileCode2 size={14} style={{ color: "#a5b4fc" }} /><span>{selectedPath}</span>{dirty && <span className="text-amber-400">• unsaved</span>}
-                  <span className="flex gap-1">
-                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-slate-300 hover:bg-white/10" onClick={() => saveCurrentFile(false)} title="Save (Ctrl+S)"><Save size={12} /></button>
-                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-slate-300 hover:bg-white/10" onClick={() => saveCurrentFile(true)} title="Save & build"><Play size={12} /></button>
-                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-rose-300 hover:bg-white/10" onClick={deleteCurrentFile} title="Delete file (checkpoints first)"><Trash2 size={12} /></button>
-                  </span>
-                </div>
-                <span className="text-[11px] text-slate-400">{draftContent.split("\n").length} lines · {(Buffer.byteLength(draftContent) / 1024).toFixed(1)} KB</span>
-              </div>
-              <div className="ws-code-editor">
-                <div className="ws-code-gutter">{lineNumbers}</div>
-                <textarea spellCheck={false} className="ws-code-textarea" value={draftContent} onChange={(e) => { setDraftContent(e.target.value); setDirty(true); }} onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); saveCurrentFile(false); } if (e.key === "Tab") { e.preventDefault(); const target = e.currentTarget; const start = target.selectionStart; const end = target.selectionEnd; const next = draftContent.slice(0, start) + "  " + draftContent.slice(end); setDraftContent(next); setDirty(true); requestAnimationFrame(() => { target.selectionStart = target.selectionEnd = start + 2; }); } }} aria-label={`Editing ${selectedPath}`} />
-              </div>
-            </> : <div className="flex flex-1 items-center justify-center text-[13px] text-slate-400">Select a file in the Files tab or create a new one.</div>}
-          </div>
-        )}
-
-        {rightTab === "files" && (
+          <div className="ws-code-layout">
+            <div className="ws-code-rail">
           <div className="ws-files-scroll">
             <div className="flex items-center gap-2">
               <div className="relative flex-1">
@@ -895,17 +881,39 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                 {!assets.length && <div className="py-2 text-[11.5px] nx-muted">No assets yet. Generated images and PDF reports will appear here.</div>}
               </div>
             </div>
+          </div>            </div>
+          <div className="ws-code-area">
+            {selectedPath ? <>
+              <div className="ws-code-top">
+                <div className="flex items-center gap-2">
+                  <FileCode2 size={14} style={{ color: "#a5b4fc" }} /><span>{selectedPath}</span>{dirty && <span className="text-amber-400">• unsaved</span>}
+                  <span className="flex gap-1">
+                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-slate-300 hover:bg-white/10" onClick={() => saveCurrentFile(false)} title="Save (Ctrl+S)"><Save size={12} /></button>
+                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-slate-300 hover:bg-white/10" onClick={() => saveCurrentFile(true)} title="Save & build"><Play size={12} /></button>
+                    <button className="rounded-md px-1.5 py-0.5 text-[10.5px] font-bold text-rose-300 hover:bg-white/10" onClick={deleteCurrentFile} title="Delete file (checkpoints first)"><Trash2 size={12} /></button>
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-400">{draftContent.split("\n").length} lines · {(Buffer.byteLength(draftContent) / 1024).toFixed(1)} KB</span>
+              </div>
+              <div className="ws-code-editor">
+                <div className="ws-code-gutter">{lineNumbers}</div>
+                <textarea spellCheck={false} className="ws-code-textarea" value={draftContent} onChange={(e) => { setDraftContent(e.target.value); setDirty(true); }} onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); saveCurrentFile(false); } if (e.key === "Tab") { e.preventDefault(); const target = e.currentTarget; const start = target.selectionStart; const end = target.selectionEnd; const next = draftContent.slice(0, start) + "  " + draftContent.slice(end); setDraftContent(next); setDirty(true); requestAnimationFrame(() => { target.selectionStart = target.selectionEnd = start + 2; }); } }} aria-label={`Editing ${selectedPath}`} />
+              </div>
+            </> : <div className="flex flex-1 items-center justify-center text-[13px] text-slate-400">Select a file from the list or create a new one.</div>}
+          </div>
           </div>
         )}
 
-        {diagVisible && (
+
+
+        {diagOpen && (
           <div className="ws-diag" style={latestBuildFailed ? { borderTopColor: "rgba(248,113,113,.5)" } : undefined}>
-            <button className="ws-diag-head" onClick={toggleDiag} aria-expanded={diagVisible}>
+            <button className="ws-diag-head" onClick={() => setDiagOpen(false)} aria-expanded={diagOpen}>
               <ListChecks size={13} /> <span className="flex-1 text-left">{latestBuildFailed ? "Build problem" : "Build details"}</span>
               {latestBuild && <span className={`nx-pill ${latestBuild.status === "success" ? "success" : "error"}`} style={{ fontSize: 10 }}>{latestBuild.status} · v{latestBuild.previewVersion} · {latestBuild.durationMs}ms</span>}
-              {diagVisible ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <ChevronDown size={13} />
             </button>
-            {diagVisible && (
+            {diagOpen && (
               <div className="ws-diag-body">
                 {latestBuild ? <>
                   {latestBuild.diagnostics.filter((d) => d.severity === "error").map((d, i) => <div key={i} className="diag-error">{d.file ? `${d.file}${d.line ? `:${d.line}` : ""}: ` : ""}{d.message}</div>)}
