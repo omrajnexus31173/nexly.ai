@@ -145,7 +145,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const abortRef = useRef<AbortController | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const quickPrompts = ["Explain the current architecture", "Add a customer feedback section", "Rename the heading to Nova Studio"];
+  const quickPrompts = ["Build a todo list app", "Make a portfolio for a photographer", "Add a contact form to my site"];
 
   const sortedConversations = [...(bundle.conversations || [])].sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt));
   const defaultConversationId = [...(bundle.conversations || [])].sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt))[0]?.id || null;
@@ -421,7 +421,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     await refreshBundle();
     setMode("build");
     setShowPlan(false);
-    await sendAgent("Implement the approved architecture plan now. Generate all required source files and run an isolated build verification.");
+    await sendAgent("Build the approved plan now. Create all the files and check it works.");
   }
 
   async function addInstruction(event: React.FormEvent) {
@@ -561,13 +561,10 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             </div>
           </>}
         </div>
-        <button className={`nx-pill hidden md:inline-flex ${bundle.project.lastBuildStatus === "success" ? "success" : bundle.project.lastBuildStatus === "failed" ? "error" : "warning"}`} onClick={toggleDiag} title="Build diagnostics">{bundle.project.lastBuildStatus === "success" ? `Built v${bundle.project.previewVersion}` : bundle.project.lastBuildStatus === "failed" ? "Build issue — view" : "Draft"}</button>
       </div>
       <div className="flex items-center gap-1.5">
         <button className="nx-button sm" onClick={() => setModal("checkpoints")} title="Checkpoints & recovery history"><History size={14} /> <span className="hidden xl:inline">History</span></button>
-        <button className="nx-button sm" onClick={runBuild} disabled={building}><Play size={13} /> <span className="ws-hide-mobile">{building ? "Building" : "Build"}</span></button>
         <button className="nx-button sm primary" onClick={() => setModal("deploy")} title="Deploy with Vercel"><Rocket size={14} /> <span className="ws-hide-mobile">{bundle.project.deploymentUrl ? "Live" : "Deploy"}</span></button>
-        <Link href="/settings" className="nx-button sm ghost" title="Settings"><Settings size={15} /></Link>
         <div className="ws-menu-wrap">
           <button className="nx-button sm ghost" style={{ padding: "7px 8px" }} onClick={() => setTopMenuOpen((v) => !v)} title="More actions" aria-label="More actions" aria-expanded={topMenuOpen}><MoreHorizontal size={16} /></button>
           {topMenuOpen && <>
@@ -575,6 +572,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             <div className="ws-menu" role="menu">
               <button className="ws-menu-item" role="menuitem" onClick={() => { setTopMenuOpen(false); setModal("github"); }}><GitBranch size={13} /> {bundle.project.repositoryFullName ? "GitHub · Synced" : "GitHub sync"}</button>
               <a className="ws-menu-item" role="menuitem" href={`/api/projects/${bundle.project.id}/download`} onClick={() => setTopMenuOpen(false)}><Download size={13} /> Download project (.zip)</a>
+              <Link className="ws-menu-item" role="menuitem" href="/settings" onClick={() => setTopMenuOpen(false)}><Settings size={13} /> Settings</Link>
               <button className="ws-menu-item" role="menuitem" onClick={logout}><LogOut size={13} /> Sign out</button>
               <div className="ws-menu-item" style={{ justifyContent: "space-between" }}><span>Theme</span><ThemeToggle /></div>
             </div>
@@ -601,7 +599,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             <button className={`nx-button sm chat-ghost ${chatsOpen ? "chat-ghost-active" : ""}`} onClick={() => setChatsOpen((v) => !v)} aria-expanded={chatsOpen}><MessageSquare size={13} /> Chats</button>
             <button className={`nx-button sm chat-ghost ${rulesOpen ? "chat-ghost-active" : ""}`} onClick={() => setRulesOpen((v) => !v)} aria-expanded={rulesOpen}>Rules{activeInstructions ? ` (${activeInstructions})` : ""}</button>
           </div>
-          <button className="nx-button sm chat-ghost" onClick={() => setShowPlan((v) => !v)} title="Specification and roadmap"><Layers size={13} /> <span className="hidden xl:inline">Plan & Spec</span></button>
+          <button className="nx-button sm chat-ghost" onClick={() => setShowPlan((v) => !v)} title="View your plan"><Layers size={13} /> <span className="hidden xl:inline">Plan</span></button>
         </div>
 
         {chatsOpen && (
@@ -624,12 +622,12 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
 
         {rulesOpen && (
           <div className="ws-side-section">
-            <div className="ws-side-label" id="ws-rules">Rules &amp; instructions ({activeInstructions} active)</div>
+            <div className="ws-side-label" id="ws-rules">Rules ({activeInstructions} on)</div>
             <form onSubmit={addInstruction} className="space-y-2 px-1">
-              <textarea className="nx-input nx-textarea" style={{ minHeight: 52, fontSize: 12, padding: 8 }} placeholder="e.g. Always keep the search bar visible; use indigo accents…" value={instructionText} onChange={(e) => setInstructionText(e.target.value)} aria-label="New project instruction" />
+              <textarea className="nx-input nx-textarea" style={{ minHeight: 52, fontSize: 12, padding: 8 }} placeholder="e.g. Always show the search bar; use blue buttons…" value={instructionText} onChange={(e) => setInstructionText(e.target.value)} aria-label="New project instruction" />
               <div className="flex items-center gap-2">
                 <select className="nx-input" style={{ fontSize: 11.5, padding: "6px 8px", width: 130 }} value={instructionCategory} onChange={(e) => setInstructionCategory(e.target.value)} aria-label="Instruction category">
-                  <option value="requirement">Requirement</option><option value="design">Design</option><option value="architecture">Architecture</option><option value="guardrail">Guardrail</option>
+                  <option value="requirement">Requirement</option><option value="design">Design</option><option value="architecture">Structure</option><option value="guardrail">Must not</option>
                 </select>
                 <button className="nx-button sm primary flex-1 justify-center" disabled={instructionText.trim().length < 4}>Save rule</button>
               </div>
@@ -645,7 +643,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                   </div>
                 </div>
               ))}
-              {!bundle.instructions.length && <p className="px-1 text-[11.5px] opacity-70">No rules yet. Rules persist across sessions and model switches.</p>}
+              {!bundle.instructions.length && <p className="px-1 text-[11.5px] opacity-70">No rules yet. Rules apply to every chat.</p>}
             </div>
           </div>
         )}
@@ -653,13 +651,13 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         {showPlan && (
           <div className="ws-plan-overlay">
             <div className="flex items-center justify-between">
-              <span className="nx-pill brand">PERSISTENT SPECIFICATION & PLAN</span>
+              <span className="nx-pill brand">Your plan</span>
               <button className="nx-button sm ghost" onClick={() => setShowPlan(false)} aria-label="Close plan"><X size={14} /></button>
             </div>
             <p className="mt-2 text-[12.5px] leading-relaxed">{String(bundle.project.specification?.summary || bundle.project.description)}</p>
-            <div className="mt-3 text-[12px] font-bold">Core capabilities</div>
+            <div className="mt-3 text-[12px] font-bold">What it will include</div>
             <ul className="mt-1 space-y-1 text-[12px] nx-muted">{specFeatures.map((f, i) => <li key={i}>• {f}</li>)}</ul>
-            <div className="mt-3 text-[12px] font-bold">Development roadmap</div>
+            <div className="mt-3 text-[12px] font-bold">Steps</div>
             <div className="mt-1.5 space-y-2">{planSteps.map((step) => <div key={step.phase} className="rounded-xl border p-2.5" style={{ borderColor: "rgba(255,255,255,.10)", background: "rgba(255,255,255,.05)" }}><div className="text-[12px] font-bold">{step.phase}. {step.title}</div><div className="nx-muted mt-0.5 text-[11px]">{step.details}</div></div>)}</div>
             {!bundle.files.length && <button className="nx-button primary mt-3 w-full justify-center" onClick={approvePlanAndBuild}><CheckCircle2 size={14} /> Approve plan & start build</button>}
           </div>
@@ -670,8 +668,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           {!visibleMessages.length && !agentBusy && (
             <div className="mx-auto mt-10 max-w-md text-center">
               <Sparkles size={26} className="mx-auto" style={{ color: "var(--brand)" }} />
-              <h3 className="mt-3 text-[15px] font-bold">Describe what to build or change</h3>
-              <p className="nx-muted mt-1 text-[12.5px] leading-relaxed">Try: “Build me a complete ecommerce website with authentication, product management, payments and an admin dashboard.” NEXLY plans, writes real files, builds, and shows the live result on the right.</p>
+              <h3 className="mt-3 text-[15px] font-bold">What do you want to build?</h3>
               <div className="mt-4 flex flex-wrap justify-center gap-1.5">
                 {quickPrompts.map((qp) => <button key={qp} onClick={() => sendAgent(qp)} className="rounded-full border px-2.5 py-1 text-[11px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "rgba(255,255,255,.14)", background: "rgba(255,255,255,.06)", color: "#d7d7e2" }}>{qp}</button>)}
               </div>
@@ -688,7 +685,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           ))}
           {streamingText && (
             <div className="ws-chat-bubble">
-              <div className="mb-1 text-[10.5px] font-bold nx-muted">NEXLY · STREAMING</div>
+              <div className="mb-1 text-[10.5px] font-bold nx-muted">NEXLY</div>
               <div className="whitespace-pre-wrap break-words">{streamingText}<span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse align-text-bottom" style={{ background: "var(--brand)" }} /></div>
             </div>
           )}
@@ -696,7 +693,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             <div className="ws-exec-status">
               <div className="flex items-center gap-2">
                 {agentBusy ? <Loader2 size={13} className="animate-spin shrink-0" style={{ color: "var(--brand)" }} /> : <CheckCircle2 size={13} className="shrink-0 text-emerald-500" />}
-                <span className="min-w-0 flex-1 truncate text-[11.5px]">{streamingText ? "Generating response…" : lastActivity ? `${lastActivity.type === "error" || lastActivity.type === "fallback" ? "⚠ " : ""}${lastActivity.message.slice(0, 160)}` : "Working through tools & verification…"}</span>
+                <span className="min-w-0 flex-1 truncate text-[11.5px]">{streamingText ? "Writing…" : lastActivity ? `${lastActivity.type === "error" || lastActivity.type === "fallback" ? "⚠ " : ""}${lastActivity.message.slice(0, 160)}` : "Working…"}</span>
                 {activityEvents.length > 0 && <button className="shrink-0 text-[11px] font-bold underline" style={{ color: "var(--brand)" }} onClick={() => setShowEvents((v) => !v)} aria-expanded={showEvents}>{showEvents ? "Hide details" : "Details"}</button>}
               </div>
               {showEvents && (
@@ -722,9 +719,6 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               <button key={item} onClick={() => setMode(item)} aria-pressed={mode === item} className="rounded-lg px-2.5 py-1.5 text-[10.5px] font-bold uppercase tracking-wide transition" style={{ background: mode === item ? "var(--brand)" : "rgba(255,255,255,.06)", color: mode === item ? "#fff" : "#a9a9b8", border: `1px solid ${mode === item ? "var(--brand)" : "rgba(255,255,255,.10)"}` }}>{item}</button>
             ))}
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {quickPrompts.map((qp) => <button key={qp} disabled={agentBusy} onClick={() => sendAgent(qp)} className="rounded-full border px-2 py-1 text-[10.5px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "rgba(255,255,255,.14)", background: "rgba(255,255,255,.06)", color: "#d7d7e2" }}>{qp}</button>)}
-          </div>
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {attachments.map((a, i) => (
@@ -734,8 +728,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           )}
           <div className="flex items-end gap-2">
             <input ref={fileInputRef} type="file" multiple accept=".txt,.md,.json,.csv,.html,.js,.ts,.tsx,.css,image/*" className="hidden" onChange={(e) => { handleComposerFiles(e.target.files); e.target.value = ""; }} aria-label="Attach files" />
-            <button className="nx-button sm" style={{ padding: "9px 10px" }} disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Attach text, code or image files" aria-label="Attach files"><Paperclip size={15} /></button>
-            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Ask for a technical architecture plan…" : mode === "build" ? "Describe changes, features, or request a fix…" : "Ask about files, bugs, or architecture (read-only)…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} aria-label="Message NEXLY" />
+            <button className="nx-button sm" style={{ padding: "9px 10px" }} disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Add files" aria-label="Attach files"><Paperclip size={15} /></button>
+            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Describe your plan…" : mode === "build" ? "Describe what to change…" : "Ask a question…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} aria-label="Message NEXLY" />
             {agentBusy
               ? <button className="nx-button danger" style={{ padding: "10px 12px" }} onClick={stopAgent} title="Stop generation" aria-label="Stop generation"><Square size={15} /></button>
               : <button className="nx-button primary" style={{ padding: "10px 13px" }} disabled={!prompt.trim()} onClick={() => sendAgent()} title="Send prompt" aria-label="Send prompt"><Send size={15} /></button>}
@@ -743,10 +737,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           <div className="flex flex-wrap items-center gap-2 text-[10.5px] nx-muted">
             <label className="flex items-center gap-1.5">Model
               <select className="rounded-lg border px-2 py-1 text-[11.5px] font-semibold" style={{ borderColor: "rgba(255,255,255,.14)" }} value={preference} onChange={(e) => setPreference(e.target.value)} aria-label="Model preference">
-                <option value="auto">Auto route</option><option value="local">Local Architect (free)</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="deepseek">DeepSeek</option>
+                <option value="auto">Auto</option><option value="local">Free · built-in</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="deepseek">DeepSeek</option>
               </select>
             </label>
-            <span className={`nx-pill ${providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? "success" : "warning"}`}>{providerStatus.allowPaidModels && providerStatus.monthlyBudgetCents > 0 ? `${providerStatus.configuredProviders} external key(s)` : "Local · no paid calls"}</span>
             <span className="ml-auto hidden sm:inline">Shift+Enter for a new line</span>
           </div>
         </div>
@@ -768,7 +761,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               <a href={`/api/preview/${bundle.project.id}`} target="_blank" rel="noreferrer" className="nx-button sm" title="Open preview in a new tab" aria-label="Open preview in a new tab"><ExternalLink size={13} /></a>
             </>}
             <button className="nx-button sm" onClick={runBuild} disabled={building} title="Run build"><Play size={13} /> <span className="ws-hide-mobile">{building ? "Building" : "Build"}</span></button>
-            {latestBuild && <button className={`nx-pill ws-hide-mobile ${latestBuild.status === "success" ? "success" : "error"}`} onClick={toggleDiag} title="Build diagnostics">{latestBuild.status} · v{latestBuild.previewVersion}</button>}
+            {latestBuildFailed && <button className="nx-pill error" onClick={toggleDiag} title="Build details">Build failed</button>}
           </div>
         </div>
 
@@ -779,22 +772,15 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                 <div className="flex flex-1 items-center justify-center text-center">
                   <div>
                     <Zap size={26} className="mx-auto" style={{ color: "var(--brand)" }} />
-                    <h3 className="mt-3 text-lg font-bold">Ready to build your project</h3>
-                    <p className="nx-muted mt-1 max-w-md text-[13px]">Review the plan in Plan & Spec, then approve and build to generate real source files and a live preview here.</p>
+                    <h3 className="mt-3 text-lg font-bold">Nothing here yet</h3>
+                    <p className="nx-muted mt-1 max-w-md text-[13px]">Chat on the left, then approve the plan. Your app will show up here.</p>
                     <button className="nx-button primary mt-4" onClick={approvePlanAndBuild}><Sparkles size={14} /> Approve plan & build</button>
                   </div>
                 </div>
               ) : (
                 <div className={`ws-browser mx-auto w-full transition-all ${viewport === "mobile" ? "max-w-[390px]" : "max-w-full"}`}>
-                  <div className="ws-browser-bar">
-                    <div className="flex items-center gap-1.5">
-                      <span className="h-2 w-2 rounded-full bg-rose-400" /><span className="h-2 w-2 rounded-full bg-amber-400" /><span className="h-2 w-2 rounded-full bg-emerald-400" />
-                      <span className="ml-2 rounded-md px-2 py-0.5 font-mono text-[10.5px] nx-muted" style={{ background: "var(--surface-2)" }}>preview://{bundle.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-[10.5px] nx-muted">{previewLoading && <Loader2 size={12} className="animate-spin" />}<span>Sandboxed iframe</span></div>
-                  </div>
                   <div className="relative min-h-0 flex-1">
-                    {previewHtml ? <iframe title="Generated application preview" sandbox="allow-scripts allow-forms allow-modals" srcDoc={previewHtml} className="ws-iframe" /> : <div className="flex h-full items-center justify-center text-[13px] nx-muted">{previewLoading ? "Compiling live preview…" : "Run a build to display the live application."}</div>}
+                    {previewHtml ? <iframe title="Generated application preview" sandbox="allow-scripts allow-forms allow-modals" srcDoc={previewHtml} className="ws-iframe" /> : <div className="flex h-full items-center justify-center text-[13px] nx-muted">{previewLoading ? "Loading preview…" : "Run a build to see your app here."}</div>}
                     {previewLoading && previewHtml && <div className="pointer-events-none absolute right-3 top-3 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold shadow" style={{ background: "var(--surface)", color: "var(--brand)" }}>Refreshing…</div>}
                   </div>
                 </div>
@@ -830,7 +816,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             <div className="flex items-center gap-2">
               <div className="relative flex-1">
                 <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 nx-muted" />
-                <input className="nx-input" style={{ paddingLeft: 30, fontSize: 12, paddingTop: 7, paddingBottom: 7 }} placeholder="Filter files…" value={fileQuery} onChange={(e) => setFileQuery(e.target.value)} aria-label="Filter files" />
+                <input className="nx-input" style={{ paddingLeft: 30, fontSize: 12, paddingTop: 7, paddingBottom: 7 }} placeholder="Search files…" value={fileQuery} onChange={(e) => setFileQuery(e.target.value)} aria-label="Filter files" />
               </div>
               <button className="nx-button sm" onClick={() => setShowNewFile((v) => !v)}><FilePlus2 size={13} /> New file</button>
             </div>
@@ -860,13 +846,13 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             </div>
 
             <div className="mt-5 border-t pt-4" style={{ borderColor: "var(--border)" }}>
-              <div className="text-[12px] font-bold">Create assets</div>
-              <p className="nx-muted mt-0.5 text-[11px]">Images use your configured OpenAI/Gemini provider (paid-usage gated — never silent). PDFs are generated locally by NEXLY&apos;s document exporter.</p>
+              <div className="text-[12px] font-bold">Images and PDFs</div>
+              <p className="nx-muted mt-0.5 text-[11px]">Images need an AI key in Settings. PDFs are made instantly — no key needed.</p>
               <div className="mt-2 flex gap-2">
                 <input className="nx-input" style={{ fontSize: 12 }} placeholder="Describe an image… e.g. minimal product hero photo, warm light" value={imagePrompt} onChange={(e) => setImagePrompt(e.target.value)} aria-label="Image prompt" />
                 <button className="nx-button sm primary shrink-0" disabled={assetBusy !== null || !imagePrompt.trim()} onClick={generateImage}>{assetBusy === "image" ? <Loader2 size={13} className="animate-spin" /> : <ImageIcon size={13} />} Generate</button>
               </div>
-              <button className="nx-button sm mt-2 w-full justify-center" disabled={assetBusy !== null} onClick={generatePdf}>{assetBusy === "pdf" ? <Loader2 size={13} className="animate-spin" /> : <FileText size={13} />} Export project PDF report</button>
+              <button className="nx-button sm mt-2 w-full justify-center" disabled={assetBusy !== null} onClick={generatePdf}>{assetBusy === "pdf" ? <Loader2 size={13} className="animate-spin" /> : <FileText size={13} />} Make PDF report</button>
 
               <div className="mt-3 text-[12px] font-bold">Saved assets ({assets.length})</div>
               <div className="mt-1.5 space-y-1.5">
@@ -892,7 +878,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         {diagVisible && (
           <div className="ws-diag" style={latestBuildFailed ? { borderTopColor: "rgba(248,113,113,.5)" } : undefined}>
             <button className="ws-diag-head" onClick={toggleDiag} aria-expanded={diagVisible}>
-              <ListChecks size={13} /> <span className="flex-1 text-left">{latestBuildFailed ? "Build failed — diagnostics" : "Diagnostics"}</span>
+              <ListChecks size={13} /> <span className="flex-1 text-left">{latestBuildFailed ? "Build problem" : "Build details"}</span>
               {latestBuild && <span className={`nx-pill ${latestBuild.status === "success" ? "success" : "error"}`} style={{ fontSize: 10 }}>{latestBuild.status} · v{latestBuild.previewVersion} · {latestBuild.durationMs}ms</span>}
               {diagVisible ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
@@ -905,9 +891,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                   {bundle.builds.slice(0, 5).map((b) => (
                     <div key={b.id} className="diag-row"><span className={b.status === "success" ? "text-emerald-400" : "text-rose-400"}>●</span><span>{b.status} · v{b.previewVersion} · {b.durationMs}ms</span><span className="ml-auto opacity-60">{new Date(b.createdAt).toLocaleString()}</span></div>
                   ))}
-                </> : <div className="opacity-70">No build output yet. Run a build to see diagnostics here.</div>}
+                </> : <div className="opacity-70">No build results yet. Press Build to check your app.</div>}
                 {changesData.changed.length > 0 && <>
-                  <div className="diag-sub"><FileDiff size={12} /> Changed vs latest checkpoint ({changesData.changed.length})</div>
+                  <div className="diag-sub"><FileDiff size={12} /> Changed files ({changesData.changed.length})</div>
                   {changesData.changed.slice(0, 12).map((r) => (
                     <button key={r.key} className="diag-row diag-link" onClick={() => { const f = bundle.files.find((x) => x.path === r.path); if (f) selectFile(f); }}>
                       <span className="min-w-0 flex-1 truncate">{r.path}</span>
