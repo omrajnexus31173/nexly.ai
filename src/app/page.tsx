@@ -80,7 +80,7 @@ export default async function HomePage() {
         <div className="mt-9 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {[
             { icon: Workflow, title: "Plan, Build & Chat modes", desc: "Review a structured engineering plan before edits, authorize builds, or investigate your code read-only in Chat mode." },
-            { icon: Terminal, title: "Real builds & error repair", desc: "Compile actual React, Next.js client, HTML/CSS/JS, and Node.js projects inside an isolated sandbox and inspect compiler diagnostics." },
+            { icon: Terminal, title: "Real builds & error repair", desc: "We build your app for real — React, Next.js, plain HTML, or Node — and fix errors for you." },
             { icon: Eye, title: "Live application preview", desc: "Test the generated application in desktop and mobile viewports. Refresh instantly after verified builds." },
             { icon: Blocks, title: "Strict instruction engine", desc: "Persist project requirements, stack choices, and design preferences across sessions and model switches." },
             { icon: SlidersHorizontal, title: "Multi-model orchestration", desc: "Route across OpenAI, Anthropic, Gemini, and DeepSeek through official APIs with automatic fallback and strict budget gates." },

@@ -68,7 +68,7 @@ export async function POST(request: Request) {
       project.previewVersion = persisted.project?.previewVersion || 0;
       await db.insert(projectMessages).values({ userId: user.id, projectId: project.id, role: "assistant", mode: "build", content: result.status === "success"
         ? `Generated ${Object.keys(files).length} real source files and compiled a working live preview (v${result.previewVersion}). Explore the preview, edit any file, or request targeted changes.`
-        : `Generated ${Object.keys(files).length} files, but the isolated build reported errors. Open the Terminal panel for diagnostics.` });
+        : `Generated ${Object.keys(files).length} files, but the build reported errors. Open "Build details" under the preview to see the problem.` });
     }
     await recordAudit(user.id, project.id, "project.created", { stack, planningMode });
     return Response.json({ project }, { status: 201 });

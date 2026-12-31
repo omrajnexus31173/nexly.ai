@@ -10,7 +10,7 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
     const { id } = await context.params;
     await getOwnedProject(user.id, id);
     const html = await getLatestPreviewHtml(user.id, id);
-    if (!html) return new Response("<html><body style='font-family:sans-serif;background:#f8fafc;color:#334155;padding:32px'><h2>Preview unavailable</h2><p>Build the project to generate a live preview. If a previous build exists, restore a checkpoint or fix diagnostics in the Terminal.</p></body></html>", { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+    if (!html) return new Response("<html><body style='font-family:sans-serif;background:#f8fafc;color:#334155;padding:32px'><h2>Preview unavailable</h2><p>Build the project to see a live preview here. If an older build exists, restore it from History, or open Build details to see the problem.</p></body></html>", { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     return new Response(html, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
