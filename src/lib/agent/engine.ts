@@ -182,13 +182,13 @@ export async function runAgentSession(input: {
           messages.push({ role: "assistant", content: providerResponse.text || "Using tools", toolCalls: providerResponse.toolCalls });
           for (const call of providerResponse.toolCalls) {
             if (mode !== "build" && !["get_project_context", "list_files", "read_file", "search_files"].includes(call.name)) {
-              messages.push({ role: "tool", toolCallId: call.id, content: `Tool ${call.name} is disabled in ${mode} mode.` });
+              messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: `Tool ${call.name} is disabled in ${mode} mode.` });
               continue;
             }
             const result = await executeAgentTool(project, call.name, call.arguments);
             if (result.changedPaths) result.changedPaths.forEach((p) => changedPaths.add(p));
             await emit({ type: "tool", message: `${call.name}(${JSON.stringify(call.arguments).slice(0, 120)}) → ${result.ok ? "ok" : "error"}`, data: { tool: call.name, ok: result.ok } });
-            messages.push({ role: "tool", toolCallId: call.id, content: result.output.slice(0, 16_000) });
+            messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: result.output.slice(0, 16_000) });
           }
         }
         if (completed) break;
