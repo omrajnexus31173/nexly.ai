@@ -15,6 +15,7 @@ export interface ModelDescriptor {
   contextWindow: number;
   supportsTools: boolean;
   supportsStreaming: boolean;
+  supportsVision: boolean;
   paid: boolean;
   inputCostPerMillionUsd: number;
   outputCostPerMillionUsd: number;
@@ -22,18 +23,26 @@ export interface ModelDescriptor {
 }
 
 export const MODEL_REGISTRY: ModelDescriptor[] = [
-  { id: "nexly-local-architect", label: "NEXLY Local Architect (Deterministic)", provider: "local", codingScore: 5, reasoningScore: 5, contextWindow: 32000, supportsTools: true, supportsStreaming: true, paid: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0, maxOutputTokens: 4096 },
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", provider: "gemini", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.3, outputCostPerMillionUsd: 2.5, maxOutputTokens: 16384 },
-  { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", codingScore: 8, reasoningScore: 8, contextWindow: 128000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.27, outputCostPerMillionUsd: 1.1, maxOutputTokens: 8192 },
-  { id: "gpt-4.1-mini", label: "GPT-4.1 Mini", provider: "openai", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.4, outputCostPerMillionUsd: 1.6, maxOutputTokens: 16384 },
-  { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", provider: "anthropic", codingScore: 8, reasoningScore: 8, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 1.0, outputCostPerMillionUsd: 5.0, maxOutputTokens: 16384 },
-  { id: "gpt-4.1", label: "GPT-4.1", provider: "openai", codingScore: 9, reasoningScore: 9, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 2.0, outputCostPerMillionUsd: 8.0, maxOutputTokens: 16384 },
-  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", provider: "anthropic", codingScore: 10, reasoningScore: 10, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 3.0, outputCostPerMillionUsd: 15.0, maxOutputTokens: 16384 },
+  { id: "nexly-local-architect", label: "NEXLY Local Architect (Deterministic)", provider: "local", codingScore: 5, reasoningScore: 5, contextWindow: 32000, supportsTools: true, supportsStreaming: true, paid: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0, maxOutputTokens: 4096, supportsVision: false },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", provider: "gemini", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.3, outputCostPerMillionUsd: 2.5, maxOutputTokens: 16384, supportsVision: true },
+  { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", codingScore: 8, reasoningScore: 8, contextWindow: 128000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.27, outputCostPerMillionUsd: 1.1, maxOutputTokens: 8192, supportsVision: false },
+  { id: "gpt-4.1-mini", label: "GPT-4.1 Mini", provider: "openai", codingScore: 8, reasoningScore: 8, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 0.4, outputCostPerMillionUsd: 1.6, maxOutputTokens: 16384, supportsVision: true },
+  { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", provider: "anthropic", codingScore: 8, reasoningScore: 8, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 1.0, outputCostPerMillionUsd: 5.0, maxOutputTokens: 16384, supportsVision: true },
+  { id: "gpt-4.1", label: "GPT-4.1", provider: "openai", codingScore: 9, reasoningScore: 9, contextWindow: 1_000_000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 2.0, outputCostPerMillionUsd: 8.0, maxOutputTokens: 16384, supportsVision: true },
+  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", provider: "anthropic", codingScore: 10, reasoningScore: 10, contextWindow: 200000, supportsTools: true, supportsStreaming: true, paid: true, inputCostPerMillionUsd: 3.0, outputCostPerMillionUsd: 15.0, maxOutputTokens: 16384, supportsVision: true },
 ];
+
+export interface ChatImageAttachment {
+  name?: string;
+  mediaType: string;
+  /** Base64 payload without the data: URL prefix. */
+  data: string;
+}
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  images?: ChatImageAttachment[];
   toolCallId?: string;
   toolName?: string;
   toolCalls?: ToolCallRequest[];
@@ -280,12 +289,33 @@ export async function selectEligibleModels(userId: string, preference: string, t
   return { candidates: [...weighted, local] };
 }
 
+// Images ride along as message attachments (content stays a string).
+// Vision-capable models receive native image parts; other models get
+// the text plus an honest note that the image was not processed —
+// attachment claims must never overstate what the model saw.
+function imageNote(m: ChatMessage): string {
+  const names = (m.images || []).map((i) => i.name || "image").join(", ");
+  return `\n[Attached image(s): ${names}. This model cannot view images, so the image content was not processed. Suggest a vision-capable model (OpenAI, Anthropic, or Gemini) for image analysis.]`;
+}
+
+function openAIContent(m: ChatMessage, model: ModelDescriptor): unknown {
+  if (!m.images?.length) return m.content;
+  if (!model.supportsVision) return m.content + imageNote(m);
+  return [
+    { type: "text", text: m.content },
+    ...m.images.map((img) => ({ type: "image_url", image_url: { url: `data:${img.mediaType};base64,${img.data}` } })),
+  ];
+}
+
 async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
   const baseUrl = (model.provider === "deepseek" ? process.env.NEXLY_DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1" : process.env.NEXLY_OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
   const tools = toolDefs.length ? toolDefs.map((tool) => ({ type: "function" as const, function: { name: tool.name, description: tool.description, parameters: tool.parameters } })) : undefined;
   const requestBody: Record<string, unknown> = {
     model: model.id,
-    messages: messages.map(({ role, content, toolCallId, toolCalls }) => role === "tool" ? { role, content, tool_call_id: toolCallId } : role === "assistant" && toolCalls ? { role, content, tool_calls: toolCalls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } })) } : { role, content }),
+    messages: messages.map((m) => {
+      const { role, content, toolCallId, toolCalls } = m;
+      return role === "tool" ? { role, content, tool_call_id: toolCallId } : role === "assistant" && toolCalls ? { role, content, tool_calls: toolCalls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } })) } : { role, content: openAIContent(m, model) };
+    }),
     temperature: 0.2,
     max_tokens: model.maxOutputTokens,
     stream: Boolean(onDelta),
@@ -355,6 +385,8 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
   const conversation = messages.filter((m) => m.role !== "system").map((m) => {
     if (m.role === "tool") return { role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: m.content }] };
     if (m.role === "assistant" && m.toolCalls) return { role: "assistant", content: [{ type: "text", text: m.content || "Working" }, ...m.toolCalls.map((c) => ({ type: "tool_use", id: c.id, name: c.name, input: c.arguments }))] };
+    if (m.images?.length && model.supportsVision) return { role: m.role, content: [{ type: "text", text: m.content }, ...m.images.map((img) => ({ type: "image", source: { type: "base64", media_type: img.mediaType, data: img.data } }))] };
+    if (m.images?.length) return { role: m.role, content: m.content + imageNote(m) };
     return { role: m.role, content: m.content };
   });
   const anthropicBase = (process.env.NEXLY_ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
@@ -414,7 +446,8 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
   const contents = messages.filter((m) => m.role !== "system").map((m) => {
     if (m.role === "tool") return { role: "user", parts: [{ functionResponse: { name: m.toolName || callNameById.get(m.toolCallId || "") || "tool", response: { output: m.content.slice(0, 12000) } } }] };
     if (m.role === "assistant" && m.toolCalls) return { role: "model", parts: [...(m.content ? [{ text: m.content }] : []), ...m.toolCalls.map((tc) => ({ functionCall: { name: tc.name, args: tc.arguments }, ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}) }))] };
-    return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] };
+    const geminiText = m.images?.length && !model.supportsVision ? m.content + imageNote(m) : m.content;
+    return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: geminiText }, ...(m.images?.length && model.supportsVision ? m.images.map((img) => ({ inlineData: { mimeType: img.mediaType, data: img.data } })) : [])] };
   });
   const geminiBase = (process.env.NEXLY_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
   const requestBody = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, ...(toolDefs.length ? { tools: [{ functionDeclarations: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, parameters: { ...tool.parameters, type: "OBJECT" } })) }] } : {}), generationConfig: { temperature: 0.2, maxOutputTokens: model.maxOutputTokens } });

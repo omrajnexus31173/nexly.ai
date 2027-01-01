@@ -32,6 +32,8 @@ export interface ProviderResult {
   snippet: string;
   provider: SearchProviderName;
   score?: number;
+  /** Optional lead image from the source itself (e.g. Wikipedia pageimage). */
+  imageUrl?: string;
 }
 
 export type ProviderErrorKind =
@@ -432,7 +434,7 @@ function collectResults(
   items: unknown[],
   provider: SearchProviderName,
   maxResults: number | undefined,
-  map: (rec: Record<string, unknown>) => { url: unknown; title: unknown; snippet: unknown; score?: unknown } | null,
+  map: (rec: Record<string, unknown>) => { url: unknown; title: unknown; snippet: unknown; score?: unknown; imageUrl?: unknown } | null,
 ): ProviderResult[] {
   const limit = clampMaxResults(maxResults);
   const out: ProviderResult[] = [];
@@ -444,12 +446,14 @@ function collectResults(
     const url = sanitizeHttpUrl(typeof mapped.url === "string" ? mapped.url : "");
     if (!url || seen.has(url)) continue;
     seen.add(url);
+    const imageUrl = typeof mapped.imageUrl === "string" ? sanitizeHttpUrl(mapped.imageUrl) : "";
     out.push({
       title: cleanExternalText(mapped.title, 200) || url,
       url,
       snippet: cleanExternalText(mapped.snippet, 320),
       provider,
       ...(typeof mapped.score === "number" && Number.isFinite(mapped.score) ? { score: mapped.score } : {}),
+      ...(imageUrl ? { imageUrl } : {}),
     });
     if (out.length >= limit) break;
   }
@@ -583,11 +587,18 @@ function extractWikipediaPages(payload: unknown): Array<Record<string, unknown>>
 }
 
 export function parseWikipediaSearchJson(payload: unknown, maxResults = DEFAULT_MAX_RESULTS): ProviderResult[] {
-  return collectResults(extractWikipediaPages(payload), "wikipedia", maxResults, (rec) => ({
-    url: rec.fullurl || rec.url,
-    title: rec.title,
-    snippet: rec.extract,
-  }));
+  return collectResults(extractWikipediaPages(payload), "wikipedia", maxResults, (rec) => {
+    const thumb = rec.thumbnail && typeof rec.thumbnail === "object" ? rec.thumbnail as Record<string, unknown> : null;
+    const source = typeof thumb?.source === "string" ? thumb.source : "";
+    return {
+      url: rec.fullurl || rec.url,
+      title: rec.title,
+      snippet: rec.extract,
+      // Page lead image (640px thumbnail via pageimages) — only ever the
+      // URL the Wikipedia API itself returned; sanitized again downstream.
+      ...(source.startsWith("https://upload.wikimedia.org/") ? { imageUrl: source } : {}),
+    };
+  });
 }
 
 export async function searchWikipedia(query: string, options: ProviderCallOptions = {}): Promise<ProviderResult[]> {
@@ -598,7 +609,9 @@ export async function searchWikipedia(query: string, options: ProviderCallOption
     generator: "search",
     gsrsearch: query,
     gsrlimit: String(clampMaxResults(options.maxResults)),
-    prop: "extracts|info",
+    prop: "extracts|info|pageimages",
+    piprop: "thumbnail",
+    pithumbsize: "640",
     inprop: "url",
     exintro: "1",
     explaintext: "1",
@@ -636,7 +649,9 @@ export async function fetchWikipediaArticle(
     action: "query",
     format: "json",
     formatversion: "2",
-    prop: "extracts|info",
+    prop: "extracts|info|pageimages",
+    piprop: "thumbnail",
+    pithumbsize: "640",
     inprop: "url",
     explaintext: "1",
     exlimit: "1",

@@ -46,6 +46,8 @@ import {
 } from "lucide-react";
 import { Brand } from "./Brand";
 import { ThemeToggle } from "./ThemeToggle";
+import { MarkdownMessage } from "./MarkdownMessage";
+import { readPdfText } from "@/lib/pdf-text";
 import { CheckpointsModal, DeployModal, GitHubModal, type WorkspaceProject } from "./WorkspaceModals";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
 
@@ -82,19 +84,24 @@ type Bundle = {
   assets?: WorkspaceAsset[];
 };
 
-type ComposerAttachment = { name: string; content: string; kind: string };
+type ComposerAttachment =
+  | { name: string; kind: "image"; mediaType: string; data: string; previewUrl: string }
+  | { name: string; kind: "text"; content: string };
 
-function renderMarkdownLines(text: string) {
-  return text.split("\n").map((line, index) => {
-    const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-    const rendered = parts.map((part, i) => {
-      if (part.startsWith("**") && part.endsWith("**")) return <strong key={i}>{part.slice(2, -2)}</strong>;
-      if (part.startsWith("`") && part.endsWith("`")) return <code key={i} className="rounded bg-black/10 px-1 py-0.5 text-[11px]">{part.slice(1, -1)}</code>;
-      return <span key={i}>{part}</span>;
-    });
-    return <div key={index} className={line.startsWith("## ") ? "mt-1 font-bold" : line.startsWith("- ") || /^\d+\. /.test(line) ? "pl-1" : line ? "min-h-[0.45em]" : "h-2"}>{rendered}</div>;
-  });
+const IMAGE_MEDIA_TYPES: Record<string, string> = {
+  "image/png": "image/png",
+  "image/jpeg": "image/jpeg",
+  "image/webp": "image/webp",
+  "image/gif": "image/gif",
+};
+
+async function readImageAttachment(file: File): Promise<ComposerAttachment> {
+  const buffer = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < buffer.length; i += 0x8000) binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000));
+  return { name: file.name, kind: "image", mediaType: IMAGE_MEDIA_TYPES[file.type], data: btoa(binary), previewUrl: URL.createObjectURL(file) };
 }
+
 
 function fileExtension(path: string) {
   const match = path.match(/\.([a-z0-9]+)$/i);
@@ -159,6 +166,11 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const abortRef = useRef<AbortController | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const attachmentsRef = useRef<ComposerAttachment[]>([]);
+  useEffect(() => { attachmentsRef.current = attachments; }, [attachments]);
+  useEffect(() => () => {
+    attachmentsRef.current.forEach((a) => { if (a.kind === "image") URL.revokeObjectURL(a.previewUrl); });
+  }, []);
   const quickPrompts = ["Build a todo list app", "Make a portfolio for a photographer", "Add a contact form to my site"];
 
   const sortedConversations = [...(bundle.conversations || [])].sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt));
@@ -331,19 +343,58 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     finally { setBuilding(false); }
   }
 
-  async function handleComposerFiles(files: FileList | null) {
-    if (!files) return;
-    const next: ComposerAttachment[] = [];
-    for (const file of Array.from(files).slice(0, 4)) {
-      if (file.size > 250_000) { notify(`${file.name} exceeds the 250 KB attachment limit.`, true); continue; }
-      if (file.type.startsWith("image/")) {
-        next.push({ name: file.name, kind: "image", content: `[Image attached: ${file.name} (${(file.size / 1024).toFixed(1)} KB). Reference it by name in your request; connect an AI provider key in Settings for vision-capable models.]` });
-      } else {
-        const text = await file.text();
-        next.push({ name: file.name, kind: "text", content: text.slice(0, 18_000) });
+  async function handleComposerFiles(files: FileList | File[] | null) {
+    if (!files?.length) return;
+    const accepted: ComposerAttachment[] = [];
+    for (const file of Array.from(files)) {
+      if (attachmentsRef.current.length + accepted.length >= 4) { notify("You can attach up to 4 files. Remove one to add another.", true); break; }
+      try {
+        if (file.type.startsWith("image/")) {
+          if (file.size > 5_000_000) { notify(`"${file.name}" is larger than the 5 MB image limit.`, true); continue; }
+          if (!IMAGE_MEDIA_TYPES[file.type]) { notify(`"${file.name}" — ${file.type || "unknown"} images aren't supported. Use PNG, JPEG, WEBP, or GIF.`, true); continue; }
+          accepted.push(await readImageAttachment(file));
+        } else if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
+          if (file.size > 2_000_000) { notify(`"${file.name}" is larger than the 2 MB PDF limit.`, true); continue; }
+          try {
+            const text = await readPdfText(await file.arrayBuffer());
+            accepted.push({ name: file.name, kind: "text", content: text });
+          } catch {
+            notify(`"${file.name}" — no readable text found. It may be a scanned or image-only PDF; try a text-based PDF.`, true);
+          }
+        } else if (/\.docx$/i.test(file.name)) {
+          notify(`"${file.name}" — DOCX isn't supported yet. Save it as .txt or .pdf and attach that instead.`, true);
+        } else if (file.size <= 500_000 && (file.type.startsWith("text/") || /\.(txt|md|json|csv|html?|js|ts|tsx|css|log)$/i.test(file.name))) {
+          accepted.push({ name: file.name, kind: "text", content: (await file.text()).slice(0, 18_000) });
+        } else {
+          notify(`"${file.name}" isn't a supported attachment type. Supported: PNG/JPEG/WEBP/GIF images, PDF, TXT, MD, JSON, CSV, HTML, JS/TS/CSS.`, true);
+        }
+      } catch {
+        notify(`Couldn't read "${file.name}". Please try another file.`, true);
       }
     }
-    if (next.length) setAttachments((current) => [...current, ...next].slice(0, 4));
+    if (accepted.length) setAttachments((current) => [...current, ...accepted].slice(0, 4));
+  }
+
+  function removeAttachment(index: number) {
+    setAttachments((current) => current.filter((a, j) => {
+      if (j === index && a.kind === "image") URL.revokeObjectURL(a.previewUrl);
+      return j !== index;
+    }));
+  }
+
+  function onComposerDragOver(event: React.DragEvent) {
+    if (event.dataTransfer?.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; }
+  }
+
+  function onComposerDrop(event: React.DragEvent) {
+    if (!event.dataTransfer?.files?.length) return;
+    event.preventDefault();
+    void handleComposerFiles(event.dataTransfer.files);
+  }
+
+  function onComposerPaste(event: React.ClipboardEvent) {
+    const files = Array.from(event.clipboardData?.files || []);
+    if (files.length) { event.preventDefault(); void handleComposerFiles(files); }
   }
 
   async function sendAgent(promptOverride?: string, retryOf?: { prompt: string; mode: OperatingMode; attachments: ComposerAttachment[] }) {
@@ -355,6 +406,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     setAgentBusy(true);
     setLastFailed(null);
     if (!retryOf) setPrompt("");
+    attachments.forEach((a) => { if (a.kind === "image") URL.revokeObjectURL(a.previewUrl); });
     setAttachments([]);
     setStreamingText("");
     setAgentEvents([{ type: "status", message: `Starting ${sendMode.toUpperCase()} session...` }]);
@@ -367,7 +419,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       const response = await fetch(`/api/projects/${bundle.project.id}/agent`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: text, mode: sendMode, preference, conversationId: activeConversationId || undefined, attachments: sendAttachments }),
+        body: JSON.stringify({ prompt: text, mode: sendMode, preference, conversationId: activeConversationId || undefined, attachments: sendAttachments.map((a) => a.kind === "image" ? { name: a.name, kind: "image", mediaType: a.mediaType, data: a.data } : { name: a.name, kind: "text", content: a.content }) }),
         signal: controller.signal,
       });
       if (!response.ok || !response.body) {
@@ -719,13 +771,15 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                 <span>{message.role === "user" ? "YOU" : message.providerUsed ? message.providerUsed.toUpperCase() : "NEXLY"}</span>
                 {message.mode && <span className="uppercase">{message.mode}</span>}
               </div>
-              <div className="break-words">{renderMarkdownLines(message.content)}</div>
+              {message.role === "user"
+                ? <div className="whitespace-pre-wrap break-words">{message.content}</div>
+                : <MarkdownMessage text={message.content} />}
             </div>
           ))}
           {streamingText && (
             <div className="ws-chat-bubble">
               <div className="mb-1 text-[10.5px] font-bold nx-muted">NEXLY</div>
-              <div className="whitespace-pre-wrap break-words">{streamingText}<span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse align-text-bottom" style={{ background: "var(--brand)" }} /></div>
+              <div><MarkdownMessage text={streamingText} streaming /><span className="stream-cursor" aria-hidden="true" /></div>
             </div>
           )}
           {(agentBusy || activityEvents.length > 0) && (
@@ -761,14 +815,21 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {attachments.map((a, i) => (
-                <span key={i} className="nx-pill"><Paperclip size={11} />{a.name}<button onClick={() => setAttachments((c) => c.filter((_, j) => j !== i))} aria-label={`Remove ${a.name}`}>×</button></span>
+                <span key={`${a.name}-${i}`} className="nx-pill nx-attachment-pill">
+                  {a.kind === "image" ? (
+                    // eslint-disable-next-line @next/next/no-img-element -- local object URL preview thumbnail
+                    <img src={a.previewUrl} alt="" className="nx-attachment-thumb" />
+                  ) : <FileText size={11} />}
+                  <span className="nx-attachment-name">{a.name}</span>
+                  <button type="button" onClick={() => removeAttachment(i)} aria-label={`Remove ${a.name}`}>×</button>
+                </span>
               ))}
             </div>
           )}
           <div className="flex items-end gap-2">
-            <input ref={fileInputRef} type="file" multiple accept=".txt,.md,.json,.csv,.html,.js,.ts,.tsx,.css,image/*" className="hidden" onChange={(e) => { handleComposerFiles(e.target.files); e.target.value = ""; }} aria-label="Attach files" />
+            <input ref={fileInputRef} type="file" multiple accept=".txt,.md,.json,.csv,.html,.js,.ts,.tsx,.css,.pdf,image/png,image/jpeg,image/webp,image/gif" className="hidden" onChange={(e) => { handleComposerFiles(e.target.files); e.target.value = ""; }} aria-label="Attach files" />
             <button className="nx-button sm" style={{ padding: "9px 10px" }} disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Add files" aria-label="Attach files"><Paperclip size={15} /></button>
-            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Describe your plan…" : mode === "build" ? "Describe what to change…" : "Ask a question…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} aria-label="Message NEXLY" />
+            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Describe your plan…" : mode === "build" ? "Describe what to change…" : "Ask a question…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} onDragOver={onComposerDragOver} onDrop={onComposerDrop} onPaste={onComposerPaste} aria-label="Message NEXLY" />
             {agentBusy
               ? <button className="nx-button danger" style={{ padding: "10px 12px" }} onClick={stopAgent} title="Stop generation" aria-label="Stop generation"><Square size={15} /></button>
               : <button className="nx-button primary" style={{ padding: "10px 16px" }} disabled={!prompt.trim()} onClick={() => sendAgent()} title={mode === "build" ? "Build your app" : "Send prompt"} aria-label={mode === "build" ? "Build" : "Send prompt"}>{mode === "build" ? <><Zap size={15} /> Build</> : <Send size={15} />}</button>}
