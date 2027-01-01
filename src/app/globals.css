@@ -178,6 +178,19 @@ button { cursor: pointer; }
 .ws-topbar-dark .nx-button.ghost { background: transparent; border-color: transparent; }
 .ws-topbar-dark .nx-button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
 .ws-menu-label { padding: 6px 9px 3px; font-size: 10px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.usage-ring-wrap { position: relative; display: inline-flex; }
+.usage-ring-btn { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border: 1px solid rgba(255,255,255,.10); border-radius: 999px; background: rgba(255,255,255,.06); color: #ececf1; cursor: pointer; }
+.usage-ring-btn:hover { background: rgba(255,255,255,.12); }
+.usage-ring-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.usage-ring-pop { position: absolute; top: calc(100% + 6px); right: 0; z-index: 45; width: 238px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: 0 14px 36px rgba(15, 23, 42, .20); color: var(--ink); }
+.usage-ring-pop-title { font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin-bottom: 7px; }
+.usage-ring-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 12px; }
+.usage-ring-row span { color: var(--muted); }
+.usage-ring-row strong { font-weight: 700; }
+.usage-ring-sub { font-size: 11px; }
+.usage-ring-note { margin: 7px 0 2px; font-size: 11px; line-height: 1.45; color: var(--muted); }
+.usage-ring-link { display: inline-block; margin-top: 8px; font-size: 12px; font-weight: 650; color: var(--brand); text-decoration: none; }
+.usage-ring-link:hover { text-decoration: underline; }
 .ws-chat-dark { background: #1c1c22; color: #e9e9f0; }
 .ws-chat-dark .ws-chat-head { background: transparent; border-bottom-color: rgba(255,255,255,.08); }
 .ws-chat-dark .nx-button { background: rgba(255,255,255,.06); border-color: rgba(255,255,255,.10); color: #e9e9f0; }

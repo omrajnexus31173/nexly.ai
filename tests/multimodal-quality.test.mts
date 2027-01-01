@@ -201,6 +201,46 @@ describe("S9/S10 · figure PDF + mixed text/scan PDF", () => {
   });
 });
 
+describe("format matrix · JPG / WEBP / GIF + unsupported-format honesty", () => {
+  it("JPEG image reaches the pipeline byte-identical with sniffed media type", async () => {
+    const prepared = await processing.prepareAttachments([imgAtt("table.jpg", "image/jpeg")], "Read this table");
+    assert.equal(prepared.images.length, 1);
+    assert.equal(prepared.images[0].mediaType, "image/jpeg");
+    assert.ok(Buffer.from(prepared.images[0].data, "base64").equals(Buffer.from(bytes("table.jpg"))));
+  });
+  it("WEBP image reaches the pipeline byte-identical", async () => {
+    const prepared = await processing.prepareAttachments([imgAtt("diagram.webp", "image/webp")], "Explain this diagram");
+    assert.equal(prepared.images.length, 1);
+    assert.equal(prepared.images[0].mediaType, "image/webp");
+    assert.ok(Buffer.from(prepared.images[0].data, "base64").equals(Buffer.from(bytes("diagram.webp"))));
+  });
+  it("GIF image reaches the pipeline byte-identical (animated frames preserved server-side)", async () => {
+    const prepared = await processing.prepareAttachments([imgAtt("diagram.gif", "image/gif")], "Explain this diagram");
+    assert.equal(prepared.images.length, 1);
+    assert.equal(prepared.images[0].mediaType, "image/gif");
+    assert.ok(Buffer.from(prepared.images[0].data, "base64").equals(Buffer.from(bytes("diagram.gif"))));
+  });
+  it("DOCX bytes masquerading as an image are rejected by content sniffing, with a reason", async () => {
+    // ZIP local-file header — the magic DOCX/XLSX share.
+    const zipBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x00]);
+    const prepared = await processing.prepareAttachments(
+      [{ name: "report.docx", kind: "image", mediaType: "image/png", data: zipBytes.toString("base64") }],
+      "Summarize this",
+    );
+    assert.equal(prepared.images.length, 0);
+    assert.match(prepared.rejected[0].reason, /not a PNG, JPEG, WEBP, or GIF/);
+  });
+  it("an unsupported kind with no text content is rejected, never silently dropped or invented", async () => {
+    const prepared = await processing.prepareAttachments(
+      [{ name: "budget.xlsx", kind: "spreadsheet", data: Buffer.from([0x50, 0x4b, 0x03, 0x04]).toString("base64") }],
+      "What are the numbers?",
+    );
+    assert.equal(prepared.images.length, 0);
+    assert.equal(prepared.rejected.length, 1);
+    assert.match(prepared.rejected[0].reason, /no readable text content/);
+  });
+});
+
 describe("S14 · unreadable / unsupported attachment honesty", () => {
   it("blank scanned page produces an honest no-text note, not invented content", async () => {
     const prepared = await processing.prepareAttachments([pdfAtt("blank.pdf")], "What does this document say?");

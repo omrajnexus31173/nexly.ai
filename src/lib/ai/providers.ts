@@ -2,6 +2,7 @@ import { and, desc, eq, gte, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { modelUsageLogs, providerCredentials, userSettings } from "@/db/schema";
 import { decryptSecret } from "@/lib/security";
+import { computeUsageSummary, type UsageSummary } from "@/lib/usage-summary";
 import { AGENT_TOOL_DEFINITIONS } from "@/lib/agent/tools";
 
 export type ProviderId = "local" | "openai" | "anthropic" | "gemini" | "deepseek";
@@ -83,6 +84,21 @@ function envKeyFor(provider: ProviderId): string | undefined {
   }
 }
 
+/** Calendar-month accounting period, server-local time — the same window
+ *  budget enforcement uses, so the UI ring can never disagree with it. */
+export function currentMonthStart(from: Date = new Date()): Date {
+  const start = new Date(from);
+  start.setDate(1);
+  start.setHours(0, 0, 0, 0);
+  return start;
+}
+
+export function nextMonthStart(from: Date = new Date()): Date {
+  const start = currentMonthStart(from);
+  start.setMonth(start.getMonth() + 1);
+  return start;
+}
+
 export async function getProviderStatus(userId: string): Promise<{ availability: ProviderAvailability[]; allowPaidModels: boolean; monthlyBudgetCents: number }> {
   const [settings, stored] = await Promise.all([
     db.select().from(userSettings).where(eq(userSettings.userId, userId)).limit(1),
@@ -92,9 +108,7 @@ export async function getProviderStatus(userId: string): Promise<{ availability:
   // Monthly spend is aggregated from the usage ledger so budget checks bind for
   // BOTH credential sources (Settings user keys and server environment keys).
   // providerCredentials.spentCents is kept as an all-time display counter only.
-  const monthStart = new Date();
-  monthStart.setDate(1);
-  monthStart.setHours(0, 0, 0, 0);
+  const monthStart = currentMonthStart();
   const spendRows = await db.select({ provider: modelUsageLogs.provider, total: sql<number>`coalesce(sum(${modelUsageLogs.costCents}), 0)` }).from(modelUsageLogs).where(and(eq(modelUsageLogs.userId, userId), eq(modelUsageLogs.status, "success"), gte(modelUsageLogs.createdAt, monthStart))).groupBy(modelUsageLogs.provider);
   const spentByProvider = new Map(spendRows.map((row) => [row.provider, Number(row.total) || 0]));
   const availability: ProviderAvailability[] = (["openai", "anthropic", "gemini", "deepseek"] as ProviderId[]).map((provider) => {
@@ -110,6 +124,36 @@ export async function getProviderStatus(userId: string): Promise<{ availability:
     };
   });
   return { availability, allowPaidModels: settings[0]?.allowPaidModels ?? false, monthlyBudgetCents: settings[0]?.monthlyBudgetCents ?? 0 };
+}
+
+/**
+ * Monthly usage for the account header ring, aggregated server-side from
+ * the usage ledger (successful calls only — failed calls are logged with
+ * cost 0 and never counted). The limit is the user's configured monthly
+ * budget; per-provider sub-budgets still gate individual providers.
+ */
+export async function getMonthlyUsageSummary(userId: string): Promise<UsageSummary> {
+  const start = currentMonthStart();
+  const [agg, settings] = await Promise.all([
+    db.select({
+      spent: sql<number>`coalesce(sum(${modelUsageLogs.costCents}), 0)`,
+      requests: sql<number>`count(*)`,
+      inTok: sql<number>`coalesce(sum(${modelUsageLogs.inputTokens}), 0)`,
+      outTok: sql<number>`coalesce(sum(${modelUsageLogs.outputTokens}), 0)`,
+    }).from(modelUsageLogs).where(and(eq(modelUsageLogs.userId, userId), eq(modelUsageLogs.status, "success"), gte(modelUsageLogs.createdAt, start))),
+    db.select().from(userSettings).where(eq(userSettings.userId, userId)).limit(1),
+  ]);
+  const row = agg[0];
+  return computeUsageSummary({
+    spentCents: Number(row?.spent) || 0,
+    budgetCents: settings[0]?.monthlyBudgetCents ?? 0,
+    allowPaidModels: settings[0]?.allowPaidModels ?? false,
+    requestCount: Number(row?.requests) || 0,
+    inputTokens: Number(row?.inTok) || 0,
+    outputTokens: Number(row?.outTok) || 0,
+    periodStart: start.toISOString(),
+    periodEnd: nextMonthStart(start).toISOString(),
+  });
 }
 
 function estimateCostCents(model: ModelDescriptor, inputTokens: number, outputTokens: number): number {
