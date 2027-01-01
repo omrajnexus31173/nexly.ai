@@ -374,3 +374,4 @@ button { cursor: pointer; }
   .chat-image img { max-height: 300px; }
   .nx-attachment-name { max-width: 150px; }
 }
+.nx-attachment-tag { font-size: 9px; font-weight: 800; letter-spacing: 0.05em; color: var(--brand); background: var(--brand-soft); padding: 1px 5px; border-radius: 4px; flex-shrink: 0; }

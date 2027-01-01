@@ -47,7 +47,7 @@ import {
 import { Brand } from "./Brand";
 import { ThemeToggle } from "./ThemeToggle";
 import { MarkdownMessage } from "./MarkdownMessage";
-import { readPdfText } from "@/lib/pdf-text";
+import { looksLikePdf, sniffImageMediaType } from "@/lib/attachments";
 import { CheckpointsModal, DeployModal, GitHubModal, type WorkspaceProject } from "./WorkspaceModals";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
 
@@ -86,20 +86,63 @@ type Bundle = {
 
 type ComposerAttachment =
   | { name: string; kind: "image"; mediaType: string; data: string; previewUrl: string }
-  | { name: string; kind: "text"; content: string };
+  | { name: string; kind: "text"; content: string }
+  | { name: string; kind: "pdf"; data: string };
 
-const IMAGE_MEDIA_TYPES: Record<string, string> = {
-  "image/png": "image/png",
-  "image/jpeg": "image/jpeg",
-  "image/webp": "image/webp",
-  "image/gif": "image/gif",
-};
-
-async function readImageAttachment(file: File): Promise<ComposerAttachment> {
-  const buffer = new Uint8Array(await file.arrayBuffer());
+function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
-  for (let i = 0; i < buffer.length; i += 0x8000) binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000));
-  return { name: file.name, kind: "image", mediaType: IMAGE_MEDIA_TYPES[file.type], data: btoa(binary), previewUrl: URL.createObjectURL(file) };
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+/**
+ * Images are identified by magic bytes (never the claimed MIME type) and,
+ * when oversized, downscaled on a canvas to ≤1568px JPEG so the request
+ * stays well under the serverless ~4.5 MB body limit while remaining
+ * fully legible to vision models. Small images keep their original bytes.
+ * The server re-sniffs and re-validates everything regardless.
+ */
+async function readImageAttachment(file: File): Promise<ComposerAttachment> {
+  const original = new Uint8Array(await file.arrayBuffer());
+  const mediaType = sniffImageMediaType(original);
+  if (!mediaType) throw new Error(`"${file.name}" isn't a readable image — its contents don't match PNG, JPEG, WEBP, or GIF.`);
+  if (original.length > 5_000_000) throw new Error(`"${file.name}" is larger than the 5 MB image limit.`);
+  let bytes: Uint8Array<ArrayBuffer> = original;
+  let finalType: string = mediaType;
+  try {
+    const bitmap = await createImageBitmap(new Blob([original], { type: mediaType }));
+    const maxDim = Math.max(bitmap.width, bitmap.height);
+    const keepAnimatedGif = mediaType === "image/gif" && original.length <= 1_200_000;
+    if (!keepAnimatedGif && (maxDim > 1568 || original.length > 900_000)) {
+      const scale = Math.min(1, 1568 / maxDim);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.87));
+        if (blob) { bytes = new Uint8Array(await blob.arrayBuffer()); finalType = "image/jpeg"; }
+      }
+    }
+    bitmap.close();
+  } catch { /* undecodable here — send original bytes; the server decides */ }
+  return { name: file.name, kind: "image", mediaType: finalType, data: bytesToBase64(bytes), previewUrl: URL.createObjectURL(new Blob([bytes], { type: finalType })) };
+}
+
+/**
+ * PDFs are uploaded as validated bytes and processed on the server
+ * (pdfjs text extraction + OCR + page renders). The browser no longer
+ * pretends to read them with a regex — attachment status during
+ * processing is reported live via SSE events from the server.
+ */
+async function readPdfAttachment(file: File): Promise<ComposerAttachment> {
+  if (file.size > 2_500_000) throw new Error(`"${file.name}" is larger than the 2.5 MB PDF limit (server upload limit).`);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!looksLikePdf(bytes)) throw new Error(`"${file.name}" isn't a valid PDF file.`);
+  return { name: file.name, kind: "pdf", data: bytesToBase64(bytes) };
 }
 
 
@@ -350,17 +393,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       if (attachmentsRef.current.length + accepted.length >= 4) { notify("You can attach up to 4 files. Remove one to add another.", true); break; }
       try {
         if (file.type.startsWith("image/")) {
-          if (file.size > 5_000_000) { notify(`"${file.name}" is larger than the 5 MB image limit.`, true); continue; }
-          if (!IMAGE_MEDIA_TYPES[file.type]) { notify(`"${file.name}" — ${file.type || "unknown"} images aren't supported. Use PNG, JPEG, WEBP, or GIF.`, true); continue; }
           accepted.push(await readImageAttachment(file));
         } else if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
-          if (file.size > 2_000_000) { notify(`"${file.name}" is larger than the 2 MB PDF limit.`, true); continue; }
-          try {
-            const text = await readPdfText(await file.arrayBuffer());
-            accepted.push({ name: file.name, kind: "text", content: text });
-          } catch {
-            notify(`"${file.name}" — no readable text found. It may be a scanned or image-only PDF; try a text-based PDF.`, true);
-          }
+          accepted.push(await readPdfAttachment(file));
         } else if (/\.docx$/i.test(file.name)) {
           notify(`"${file.name}" — DOCX isn't supported yet. Save it as .txt or .pdf and attach that instead.`, true);
         } else if (file.size <= 500_000 && (file.type.startsWith("text/") || /\.(txt|md|json|csv|html?|js|ts|tsx|css|log)$/i.test(file.name))) {
@@ -368,8 +403,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         } else {
           notify(`"${file.name}" isn't a supported attachment type. Supported: PNG/JPEG/WEBP/GIF images, PDF, TXT, MD, JSON, CSV, HTML, JS/TS/CSS.`, true);
         }
-      } catch {
-        notify(`Couldn't read "${file.name}". Please try another file.`, true);
+      } catch (err) {
+        notify(err instanceof Error && err.message ? err.message : `Couldn't read "${file.name}". Please try another file.`, true);
       }
     }
     if (accepted.length) setAttachments((current) => [...current, ...accepted].slice(0, 4));
@@ -403,6 +438,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     if (!text || agentBusy) return;
     const sendAttachments = retryOf ? source.attachments : attachments;
     const sendMode = retryOf ? source.mode : mode;
+    const wireChars = sendAttachments.reduce((sum, a) => sum + (a.kind === "text" ? a.content.length : a.data.length), 0);
+    if (wireChars > 4_200_000) { notify("Attachments are too large to send together — the server accepts about 4.5 MB per message. Remove a file, or use a smaller PDF/image.", true); return; }
     setAgentBusy(true);
     setLastFailed(null);
     if (!retryOf) setPrompt("");
@@ -419,7 +456,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       const response = await fetch(`/api/projects/${bundle.project.id}/agent`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: text, mode: sendMode, preference, conversationId: activeConversationId || undefined, attachments: sendAttachments.map((a) => a.kind === "image" ? { name: a.name, kind: "image", mediaType: a.mediaType, data: a.data } : { name: a.name, kind: "text", content: a.content }) }),
+        body: JSON.stringify({ prompt: text, mode: sendMode, preference, conversationId: activeConversationId || undefined, attachments: sendAttachments.map((a) => a.kind === "image" ? { name: a.name, kind: "image", mediaType: a.mediaType, data: a.data } : a.kind === "pdf" ? { name: a.name, kind: "pdf", data: a.data } : { name: a.name, kind: "text", content: a.content }) }),
         signal: controller.signal,
       });
       if (!response.ok || !response.body) {
@@ -821,9 +858,15 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                     <img src={a.previewUrl} alt="" className="nx-attachment-thumb" />
                   ) : <FileText size={11} />}
                   <span className="nx-attachment-name">{a.name}</span>
+                  {a.kind === "pdf" && <span className="nx-attachment-tag">PDF</span>}
                   <button type="button" onClick={() => removeAttachment(i)} aria-label={`Remove ${a.name}`}>×</button>
                 </span>
               ))}
+              {attachments.some((a) => a.kind === "image") && (preference === "deepseek" || preference === "local") && (
+                <span className="w-full text-[10.5px] font-semibold" style={{ color: "var(--amber)" }}>
+                  {preference === "local" ? "The Local model" : "DeepSeek"} cannot view images — switch Model to Auto, OpenAI, Anthropic, or Gemini to analyze them. Attached PDF text still works.
+                </span>
+              )}
             </div>
           )}
           <div className="flex items-end gap-2">

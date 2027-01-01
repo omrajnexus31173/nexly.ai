@@ -112,6 +112,24 @@ export async function runAgentSession(input: {
     return { ok: false, message: selection.reason || "No eligible models available", events };
   }
 
+  // Multimodal honesty: with images attached, Auto prefers vision-capable
+  // models; when the model that will actually run cannot view them, say so
+  // in the activity feed AND prefix local-path answers (imageBlindNote) so
+  // the caveat persists in history. Never let a blind model imply it saw
+  // the pixels (providers additionally append a not-processed note).
+  let imageBlindNote = "";
+  if (images?.length) {
+    const visionCapable = candidates.filter((c) => c.supportsVision);
+    if (preference === "auto" && visionCapable.length) {
+      candidates = [...visionCapable, ...candidates.filter((c) => !c.supportsVision)];
+    }
+    if (!candidates[0]?.supportsVision) {
+      const label = candidates[0]?.provider === "local" ? "the built-in Local Architect" : candidates[0]?.label || "the selected model";
+      imageBlindNote = `**Note:** attached image(s) were received, but ${label} cannot view images, so they were not analyzed. Switch Model to Auto, OpenAI, Anthropic, or Gemini for image analysis. (Any extracted PDF/text attachment content is still available to this model.)\n\n`;
+      await emit({ type: "fallback", message: `Image(s) attached, but ${label} can't view images. Switch Model to Auto, OpenAI, Anthropic, or Gemini for image analysis.` });
+    }
+  }
+
   // Attached images are work requests (analyze this), never small talk.
   const conversationalIntent = images?.length ? null : classifyConversationalIntent(prompt);
   let providerFailureErrorEmitted = false;
@@ -157,7 +175,7 @@ export async function runAgentSession(input: {
     const newSpec = createSpecification({ name: project.name, description: `${project.description}. Additional requirements: ${prompt}`, stack: (project.stack || "react") as "react" | "html" | "next" | "node", instructions: activeInstructions.map((i) => i.content) });
     const newPlan = createDevelopmentPlan(newSpec);
     await db.update(projects).set({ specification: newSpec as unknown as Record<string, unknown>, plan: newPlan, updatedAt: new Date() }).where(eq(projects.id, project.id));
-    responseText = `**Architecture plan ready for ${project.name}**\n\n${(newPlan.steps as Array<{ phase: string; title: string; details: string }>).map((s) => `${s.phase}. **${s.title}** — ${s.details}`).join("\n\n")}\n\nRisks: ${(newPlan.risks as string[]).join(" ")}\n\nReview this plan and switch to **Build mode** when ready. No source files were modified.`;
+    responseText = imageBlindNote + `**Architecture plan ready for ${project.name}**\n\n${(newPlan.steps as Array<{ phase: string; title: string; details: string }>).map((s) => `${s.phase}. **${s.title}** — ${s.details}`).join("\n\n")}\n\nRisks: ${(newPlan.risks as string[]).join(" ")}\n\nReview this plan and switch to **Build mode** when ready. No source files were modified.`;
     modelLabel = "NEXLY Local Architect (Plan)";
     await emit({ type: "plan", message: "Architecture roadmap generated without changing files", data: newPlan });
     await emit({ type: "final", message: responseText });
@@ -211,11 +229,12 @@ export async function runAgentSession(input: {
         ? `Built **${project.name}** and verified the isolated preview (v${result.previewVersion}).${patchSummary ? `\n\n**Change summary:** ${patchSummary}` : ""}\n\nChanged/created files: ${[...changedPaths].join(", ")}.${freshGeneration ? " Created as a template starter with sample data — preview-session state only, no backend or database connected." : ""}\n\n${activeInstructions.length ? `Respected ${activeInstructions.length} active project instruction(s).` : ""} ${previewNote}`
         : `Your existing app was rebuilt and verified (v${result.previewVersion}), but I did not create or change the app you asked for — no files were modified.\n\n${patchSummary}\n\n${previewNote}`)
       : `The build failed. Problems found:\n${result.diagnostics.map((d) => `- ${d.file || "project"}: ${d.message}`).join("\n")}\n\nNo preview was made. See "Build details" under the preview.`;
+    if (imageBlindNote) responseText = imageBlindNote + responseText;
     modelLabel = "NEXLY Local Architect";
     await emit({ type: "final", message: responseText });
   } else if (candidates[0].provider === "local" && mode === "chat") {
     await emit({ type: "model", message: "NEXLY Local Architect · inspecting project files (read-only)" });
-    responseText = localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []);
+    responseText = imageBlindNote + localChatResponse(project, prompt, fileMap, activeInstructions, project.knownIssues || []);
     await emit({ type: "final", message: responseText });
   } else {
     const messages: ChatMessage[] = [
