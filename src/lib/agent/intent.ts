@@ -46,9 +46,30 @@ const SEARCH_SIGNAL =
 
 const QUESTION_FORM = /\?\s*$|^(what|why|how|when|where|who|which|can|could|do|does|is|are|will|would|tell me|give me|explain|describe)\b/;
 
+// Named-entity questions ("Who is OMRAJSINH RAVALJI?", "What is
+// the Eiffel Tower?", "Tell me about Ada Lovelace") ask for facts
+// about a specific entity. Memory-only answers hallucinate (seen
+// in production: an invented politician/MLA biography), so these
+// must take the tool flow where web_search can verify. Detected
+// from capitalized name tokens in the ORIGINAL prompt (the
+// classifier otherwise operates on lowered text). Capability
+// small-talk ("Who are you?", "What can you do?") has no name
+// tokens and stays conversational.
+function hasNamedEntityQuestion(prompt: string): boolean {
+  const words = prompt.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+  const hasProperToken = words.slice(1).some((word) => {
+    const cleaned = word.replace(/[?.!,;:]+$/, "");
+    return /^[\p{Lu}][\p{L}'’-]+$/u.test(cleaned);
+  });
+  if (!hasProperToken) return false;
+  return /^\s*(hi|hello|hey)?[,\s]*(who|what)\b/i.test(prompt)
+    || /^\s*(hi|hello|hey)?[,\s]*(tell me about|describe|explain)\b/i.test(prompt);
+}
+
 export function isWebSearchRequest(prompt: string): boolean {
   const text = prompt.trim().toLowerCase().replace(/\s+/g, " ");
-  return SEARCH_SIGNAL.test(text);
+  return SEARCH_SIGNAL.test(text) || hasNamedEntityQuestion(prompt) || /^who\s+(is|was|were)\b/.test(text);
 }
 
 export function classifyConversationalIntent(prompt: string): ConversationalIntent | null {
@@ -60,6 +81,7 @@ export function classifyConversationalIntent(prompt: string): ConversationalInte
   if (words.length > 20 || text.length > 200) return null;
   if (PROJECT_SIGNAL.test(text) || PROJECT_RELATIVE_SIGNAL.test(text)) return null;
   if (SEARCH_SIGNAL.test(text)) return null;
+  if (hasNamedEntityQuestion(prompt)) return null;
 
   const short = words.length <= 8;
   if (FAREWELL.test(text) && short) return { category: "farewell" };
@@ -67,6 +89,10 @@ export function classifyConversationalIntent(prompt: string): ConversationalInte
   if (GREETING_START.test(text)) return { category: "greeting" };
   if (WELLBEING.test(text)) return { category: "wellbeing" };
   if (CAPABILITY.test(text)) return { category: "capability" };
+  // Remaining "who is/was ..." questions are about a person or role
+  // (capability small-talk such as "who are you" handled above) —
+  // verify via search instead of answering from memory.
+  if (/^who\s+(is|was|were)\b/.test(text)) return null;
   if (PRAISE_ONLY.test(text) && short) return { category: "thanks" };
   if (FOLLOWUP_START.test(text)) return null;
   if (QUESTION_FORM.test(text)) return { category: "casual" };
