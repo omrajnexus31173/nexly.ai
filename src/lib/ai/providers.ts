@@ -303,7 +303,7 @@ function openAIContent(m: ChatMessage, model: ModelDescriptor): unknown {
   if (!model.supportsVision) return m.content + imageNote(m);
   return [
     { type: "text", text: m.content },
-    ...m.images.map((img) => ({ type: "image_url", image_url: { url: `data:${img.mediaType};base64,${img.data}` } })),
+    ...m.images.map((img) => ({ type: "image_url", image_url: { url: `data:${img.mediaType};base64,${img.data}`, detail: "high" } })),
   ];
 }
 
