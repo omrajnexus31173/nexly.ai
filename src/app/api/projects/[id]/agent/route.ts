@@ -12,17 +12,30 @@ import { eq } from "drizzle-orm";
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
-interface AttachmentInput { name: string; content: string; kind?: string }
+type AttachmentInput =
+  | { name: string; kind: "text"; content: string }
+  | { name: string; kind: "image"; mediaType: string; data: string };
+
+const IMAGE_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MAX_IMAGE_BASE64 = 7_000_000; // ~5 MB binary, matching the client intake limit
 
 function sanitizeAttachments(raw: unknown): AttachmentInput[] {
   if (!Array.isArray(raw)) return [];
   const attachments: AttachmentInput[] = [];
   for (const item of raw.slice(0, 4)) {
     if (!item || typeof item !== "object") continue;
-    const name = String((item as { name?: unknown }).name || "attachment").slice(0, 120);
-    const content = String((item as { content?: unknown }).content || "").slice(0, 20_000);
-    const kind = String((item as { kind?: unknown }).kind || "text").slice(0, 20);
-    if (content) attachments.push({ name, content, kind });
+    const record = item as Record<string, unknown>;
+    const name = String(record.name || "attachment").slice(0, 120);
+    if (record.kind === "image") {
+      const mediaType = String(record.mediaType || "");
+      const data = String(record.data || "");
+      if (!IMAGE_MEDIA_TYPES.has(mediaType)) continue;
+      if (!/^[A-Za-z0-9+/=_-]+$/.test(data) || data.length > MAX_IMAGE_BASE64) continue;
+      attachments.push({ name, kind: "image", mediaType, data });
+      continue;
+    }
+    const content = String(record.content || "").slice(0, 20_000);
+    if (content) attachments.push({ name, kind: "text", content });
   }
   return attachments;
 }
@@ -43,9 +56,14 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const conversation = await resolveConversation(user.id, id, typeof body.conversationId === "string" ? body.conversationId : null);
 
     const attachmentContext = attachments
-      .map((a) => `\n\n--- Attachment: ${a.name} (${a.kind}) ---\n${a.content.slice(0, 12_000)}`)
+      .filter((a): a is Extract<AttachmentInput, { kind: "text" }> => a.kind === "text")
+      .map((a) => `\n\n--- Attachment: ${a.name} (text) ---\n${a.content.slice(0, 12_000)}`)
       .join("");
-    const effectivePrompt = attachments.length ? `${prompt}${attachmentContext}` : prompt;
+    const images = attachments
+      .filter((a): a is Extract<AttachmentInput, { kind: "image" }> => a.kind === "image")
+      .map((a) => ({ name: a.name, mediaType: a.mediaType, data: a.data }));
+    const imageNote = images.length ? `\n\n[User attached image(s): ${images.map((i) => i.name).join(", ")} — analyze the attached image(s) directly.]` : "";
+    const effectivePrompt = `${prompt}${attachmentContext}${imageNote}`;
 
     await db.insert(projectMessages).values({
       userId: user.id,
@@ -54,7 +72,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       role: "user",
       content: prompt,
       mode,
-      metadata: attachments.length ? { attachments: attachments.map((a) => ({ name: a.name, kind: a.kind, size: a.content.length })) } : {},
+      metadata: attachments.length ? { attachments: attachments.map((a) => ({ name: a.name, kind: a.kind, size: a.kind === "text" ? a.content.length : a.data.length })) } : {},
     });
     if (conversation.title === "New conversation" || conversation.title === "Main conversation") {
       await db.update(conversations).set({ title: prompt.slice(0, 48), updatedAt: new Date() }).where(eq(conversations.id, conversation.id));
@@ -71,7 +89,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
           catch { abortController.abort(); }
         };
         try {
-          const result = await runAgentSession({ userId: user.id, projectId: id, prompt: effectivePrompt, mode, preference, signal: abortController.signal, onEvent: send });
+          const result = await runAgentSession({ userId: user.id, projectId: id, prompt: effectivePrompt, mode, preference, signal: abortController.signal, images, onEvent: send });
           await db.insert(projectMessages).values({ userId: user.id, projectId: id, conversationId: conversation.id, role: "assistant", content: result.message || "Task completed.", mode, providerUsed: result.modelLabel, metadata: { changedPaths: result.changedPaths, fallbackFrom: result.fallbackFrom } });
           await db.update(projects).set({ status: result.changedPaths?.length ? "ready" : project.status, updatedAt: new Date() }).where(eq(projects.id, id));
           send({ type: "done", ok: result.ok, model: result.modelLabel, changedPaths: result.changedPaths });
