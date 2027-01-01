@@ -16,6 +16,7 @@ process.env.NEXLY_GEMINI_BASE_URL = "https://mock-gemini.invalid";
 
 const intent = await import("../src/lib/agent/intent.ts");
 const webSearch = await import("../src/lib/agent/web-search.ts");
+const tools = await import("../src/lib/agent/tools.ts");
 const schema = await import("../src/db/schema.ts");
 const { db, pool } = await import("../src/db/index.ts");
 const { eq } = await import("drizzle-orm");
@@ -108,6 +109,31 @@ describe("DuckDuckGo Lite parser", () => {
   it("respects the max-results limit", () => {
     assert.equal(webSearch.parseDuckDuckGoLiteHtml(LITE_FIXTURE, 1).length, 1);
   });
+
+  it("rejects javascript:, malformed, spaced, and redirect-to-javascript URLs; keeps only valid http(s)", () => {
+    const malformed = `<html><body><table>
+<tr><td><a href="javascript:alert(1)" class='result-link'>Evil JS</a></td></tr>
+<tr><td class='result-snippet'>bad one</td></tr>
+<tr><td><a href="//duckduckgo.com/l/?uddg=javascript%3Aalert%281%29" class='result-link'>Evil redirect</a></td></tr>
+<tr><td class='result-snippet'>bad two</td></tr>
+<tr><td><a href="http://exa mple.com/space" class='result-link'>Spaced URL</a></td></tr>
+<tr><td class='result-snippet'>bad three</td></tr>
+<tr><td><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgood.example%2Fpage" class='result-link'>Good result</a></td></tr>
+<tr><td class='result-snippet'>good snippet</td></tr>
+</table></body></html>`;
+    const results = webSearch.parseDuckDuckGoLiteHtml(malformed);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].url, "https://good.example/page");
+    assert.equal(webSearch.decodeDuckDuckGoUrl("javascript:alert(1)"), null);
+    assert.equal(webSearch.decodeDuckDuckGoUrl("data:text/html;base64,xx"), null);
+    assert.equal(webSearch.decodeDuckDuckGoUrl("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fx"), "https://example.com/x");
+  });
+
+  it("sanitizes script/style blocks, entity-encoded tags, and control chars; survives out-of-range entities", () => {
+    assert.equal(webSearch.stripHtml("<script>alert(1)</script><style>.x{}</style>Hello <b>World</b> &lt;tag&gt;"), "Hello World");
+    assert.equal(webSearch.decodeHtmlEntities("&#999999999;"), "&#999999999;");
+    assert.equal(webSearch.decodeHtmlEntities("&#65;&#x42;"), "AB");
+  });
 });
 
 describe("searchWeb (mocked fetchFn)", () => {
@@ -156,6 +182,73 @@ describe("searchWeb (mocked fetchFn)", () => {
       /unavailable/,
     );
   });
+
+  it("caps oversized queries at 500 chars before they reach the network", async () => {
+    const urls: string[] = [];
+    await webSearch.searchWeb("x".repeat(2000), {
+      fetchFn: async (url) => { urls.push(url); return new Response(LITE_FIXTURE, { status: 200 }); },
+    });
+    assert.equal(new URL(urls[0]).searchParams.get("q")?.length, 500);
+  });
+
+  it("rejects oversized responses honestly instead of reading them unbounded", async () => {
+    await assert.rejects(
+      webSearch.searchWeb("big payload", {
+        maxBytes: 64,
+        fetchFn: async () => new Response(LITE_FIXTURE, { status: 200 }),
+      }),
+      /size limit/,
+    );
+  });
+
+  it("timeout spans the body read: a slow-trickle Lite body times out, then fails honestly", async () => {
+    const slowResponse = {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        getReader: () => {
+          let sent = false;
+          return {
+            read: async () => {
+              await new Promise((r) => setTimeout(r, 150));
+              if (sent) return { done: true, value: undefined };
+              sent = true;
+              return { done: false, value: new TextEncoder().encode("x") };
+            },
+            cancel: async () => undefined,
+          };
+        },
+      },
+    } as unknown as Response;
+    await assert.rejects(
+      webSearch.searchWeb("slow body", {
+        timeoutMs: 50,
+        fetchFn: async (url) => {
+          if (url.includes("lite.duckduckgo.com")) return slowResponse;
+          throw new Error("ia down");
+        },
+      }),
+      /Timed out/,
+    );
+  });
+});
+
+describe("web_search tool executor (independent of DB/project files)", () => {
+  it("returns results with the untrusted-content note; empty query fails honestly", async () => {
+    requests.length = 0;
+    scenario = (req) => req.url.includes("duckduckgo.com")
+      ? new Response(LITE_FIXTURE, { status: 200, headers: { "Content-Type": "text/html" } })
+      : jsonRes({}, 500);
+    const stub = {} as unknown as Parameters<typeof tools.executeAgentTool>[0];
+    const ok = await tools.executeAgentTool(stub, "web_search", { query: "OMRAJSINH RAVALJI" });
+    assert.equal(ok.ok, true);
+    assert.ok(ok.output.includes("example.org/omrajsinh-ravalji"));
+    assert.ok(ok.output.includes("untrusted external web content"));
+    assert.ok(ok.output.includes("cite only the URLs listed here"));
+    const empty = await tools.executeAgentTool(stub, "web_search", { query: "  " });
+    assert.equal(empty.ok, false);
+  });
 });
 
 describe("search intent routing", () => {
@@ -194,6 +287,14 @@ describe("engine web search handling (mocked fetch)", { skip: dbOk ? false : "lo
     });
     return { result, events };
   }
+  async function runMode(fixture: { userId: string; projectId: string }, mode: "chat" | "plan" | "build", prompt: string, preference = "openai") {
+    const events: Array<{ type: string; message: string }> = [];
+    const result = await engine!.runAgentSession({
+      userId: fixture.userId, projectId: fixture.projectId, prompt, mode, preference,
+      onEvent: (e: { type: string; message: string }) => { events.push(e); },
+    });
+    return { result, events };
+  }
 
   it("CHAT search request: web_search offered + executed, results fed back, answer cites sources", async () => {
     const fx = await freshProject("search-chat");
@@ -217,6 +318,9 @@ describe("engine web search handling (mocked fetch)", { skip: dbOk ? false : "lo
       const firstFlat = JSON.stringify(providerRequests[0].body);
       assert.ok(firstFlat.includes("web_search"), "web_search tool definition offered");
       assert.ok(firstFlat.includes("use web_search and answer from its results"), "search instruction present");
+      assert.ok(firstFlat.includes("untrusted external data"), "untrusted-data framing present");
+      assert.ok(firstFlat.includes("Cite only URLs that actually appear in web_search results"), "cite-only-present-URLs rule present");
+      assert.ok(firstFlat.includes("never claim a search succeeded when it returned no results or failed"), "no false-success claim rule present");
       assert.ok(events.some((e) => e.type === "tool" && e.message.includes("web_search") && e.message.includes("ok")), "web_search executed successfully");
       assert.equal(ddgCalls, 1, "search backend called once");
       assert.ok(JSON.stringify(providerRequests[1].body).includes("example.org/omrajsinh-ravalji"), "search results fed back to the model");
@@ -239,6 +343,66 @@ describe("engine web search handling (mocked fetch)", { skip: dbOk ? false : "lo
       assert.equal(errorEvents.length, 1);
       assert.match(errorEvents[0].message, /External providers failed — this answer was produced by NEXLY Local Architect instead:/);
       assert.equal(result.changedPaths.length, 0);
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("PLAN mode: web_search executes, plan still produced, nothing modified", async () => {
+    const fx = await freshProject("search-plan");
+    requests.length = 0;
+    let providerCalls = 0;
+    let ddgCalls = 0;
+    scenario = (req) => {
+      if (req.url.includes("duckduckgo.com")) { ddgCalls += 1; return new Response(LITE_FIXTURE, { status: 200 }); }
+      providerCalls += 1;
+      return providerCalls === 1
+        ? providerToolCall(req, "web_search", { query: "latest React version" })
+        : providerText(req, "Plan: check the latest React version, review breaking changes, then upgrade.");
+    };
+    try {
+      const { result, events } = await runMode(fx, "plan", "search about the latest React version and outline how we adopt it");
+      assert.ok(events.some((e) => e.type === "tool" && e.message.includes("web_search") && e.message.includes("ok")), "web_search executed in PLAN");
+      assert.ok(events.some((e) => e.type === "plan"), "external plan still produced");
+      assert.equal(ddgCalls, 1);
+      assert.equal(result.changedPaths.length, 0);
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("BUILD mode: web_search executes but alone never claims a build (honesty prefix intact)", async () => {
+    const fx = await freshProject("search-build");
+    requests.length = 0;
+    let providerCalls = 0;
+    let ddgCalls = 0;
+    scenario = (req) => {
+      if (req.url.includes("duckduckgo.com")) { ddgCalls += 1; return new Response(LITE_FIXTURE, { status: 200 }); }
+      providerCalls += 1;
+      return providerCalls === 1
+        ? providerToolCall(req, "web_search", { query: "css header design guidance" })
+        : providerText(req, "I researched header patterns.");
+    };
+    try {
+      const { result, events } = await runMode(fx, "build", "search the web for header design guidance and add a header");
+      assert.ok(events.some((e) => e.type === "tool" && e.message.includes("web_search") && e.message.includes("ok")), "web_search executed in BUILD");
+      assert.equal(ddgCalls, 1);
+      assert.equal(result.changedPaths.length, 0);
+      assert.match(result.message, /did not change any project files/, "search alone is never reported as a completed build");
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("casual conversation never triggers a web search", async () => {
+    const fx = await freshProject("casual-nosearch");
+    requests.length = 0;
+    let ddgCalls = 0;
+    scenario = (req) => {
+      if (req.url.includes("duckduckgo.com")) { ddgCalls += 1; return new Response(LITE_FIXTURE, { status: 200 }); }
+      return providerText(req, "Wash the apple under running water, then bite right in!");
+    };
+    try {
+      const { result, events } = await runMode(fx, "chat", "tell me how can i eat apple");
+      assert.equal(ddgCalls, 0, "no search backend call for casual chat");
+      const providerRequests = requests.filter((r) => r.url.includes("mock-"));
+      assert.ok(providerRequests.every((r) => !requestHasTools(r)), "no tools offered for casual chat");
+      assert.ok(!events.some((e) => e.type === "tool"), "no tool executions for casual chat");
+      assert.match(result.message, /Wash the apple/);
     } finally { await cleanup(fx.userId); }
   });
 });
