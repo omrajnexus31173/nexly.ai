@@ -378,13 +378,16 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   if (ip.includes("%")) return true;
   const version = isIP(ip);
   if (version === 4) {
-    const [a, b, c] = ip.split(".").map(Number);
+    const [a, b, c, d] = ip.split(".").map(Number);
     return a === 0 || a === 10 || a === 127 || a >= 224
       || (a === 172 && b >= 16 && b <= 31)
       || (a === 192 && b === 168)
       || (a === 169 && b === 254)
       || (a === 100 && b >= 64 && b <= 127)
-      || (a === 192 && b === 0 && c === 0)
+      // 192.0.0.0/24 is special-purpose except PCP anycast .9/.10,
+      // which the registry marks globally reachable (kept public).
+      || (a === 192 && b === 0 && c === 0 && d !== 9 && d !== 10)
+      || (a === 192 && b === 88 && c === 99)
       || (a === 192 && b === 0 && c === 2)
       || (a === 198 && (b === 18 || b === 19))
       || (a === 198 && b === 51 && c === 100)
@@ -406,6 +409,12 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (isMapped || isIpv4Compatible || isNat64WellKnown) return isPrivateOrReservedIp(embeddedV4(g6, g7));
     if (isNat64Local48) return isPrivateOrReservedIp(embeddedV4(g3, g4));
     if (g0 === 0x2001 && g1 === 0) return true; // Teredo 2001::/32 embeds obscured IPv4; never a legitimate provider destination
+    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true; // 100::/64 discard-only
+    if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 documentation
+    if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0) return true; // 2001:2::/48 benchmarking
+    if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return true; // 2001:10::/28 ORCHID (deprecated)
+    if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2
+    if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local (deprecated)
     if (g0 === 0x2002) return isPrivateOrReservedIp(embeddedV4(g1, g2)); // 6to4 embeds its v4 site in g1-g2
     if (g.every((x) => x === 0)) return true; // :: unspecified
     if (g[7] === 1 && g.slice(0, 7).every((x) => x === 0)) return true; // ::1 loopback

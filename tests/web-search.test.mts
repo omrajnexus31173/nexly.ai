@@ -687,7 +687,7 @@ describe("PR24 DNS audit: mixed answers, mapped IPv6 forms, per-hop DNS, resolve
       "64:ff9b:1:a9fe:a9fe::",
       "2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2",
       "fe80::1%lo", "2001:4860:4860::8888%lo",
-      "192.0.0.9", "192.0.0.1", "192.0.2.1", "198.18.0.1", "198.19.255.1", "198.51.100.1", "203.0.113.1",
+      "192.0.0.1", "192.0.2.1", "198.18.0.1", "198.19.255.1", "198.51.100.1", "203.0.113.1",
       "240.0.0.1", "255.255.255.255", "010.0.0.1", "127.1",
     ]) {
       assert.equal(webSearch.isPrivateOrReservedIp(ip), true, ip);
@@ -718,6 +718,41 @@ describe("PR24 DNS audit: mixed answers, mapped IPv6 forms, per-hop DNS, resolve
     assert.equal(outcome.source, "duckduckgo-instant-answer", "late public resolution did not resurrect the timed-out Lite attempt");
     assert.ok(!fetched.some((u) => u.includes("lite.duckduckgo.com")), "timed-out host never fetched");
     assert.ok(Date.now() - started < 2000, "bounded by the attempt budget despite the slow resolver");
+  });
+
+  it("registry completeness: discard/documentation/benchmarking/ORCHID/site-local and deprecated relay ranges reject; global anycast stays public", () => {
+    for (const ip of [
+      "100::1", "2001:db8::1", "2001:2::1", "2001:10::1", "2001:20::1", "fec0::1",
+      "192.88.99.1",
+      "64:ff9b::169.254.169.254", "0:0:0:0:0:0:808:808",
+      "::FFFF:7F00:1", "2001:0000:0000:0000:0000:0000:0000:0001",
+    ]) {
+      // note: 0:0:0:0:0:0:808:808 is ::8.8.8.8 expanded — handled below as public; remove from this list via separate assert
+      assert.equal(webSearch.isPrivateOrReservedIp(ip), ip === "0:0:0:0:0:0:808:808" ? false : true, ip);
+    }
+    for (const ip of ["192.0.0.9", "192.0.0.10", "192.31.196.1", "192.52.193.1", "192.175.48.1", "2001:1::1", "2606:4700:4700::1111"]) {
+      assert.equal(webSearch.isPrivateOrReservedIp(ip), false, ip);
+    }
+  });
+
+  it("resolver rejecting AFTER the timeout cannot crash the process or mutate the settled outcome", async () => {
+    const outcome = await webSearch.searchWeb("India", {
+      timeoutMs: 50,
+      resolveHostIps: async (host) => {
+        if (host.includes("lite.duckduckgo.com")) {
+          return await new Promise<string[]>((_resolve, reject) => setTimeout(() => reject(new Error("late SERVFAIL")), 250));
+        }
+        return ["93.184.216.34"];
+      },
+      fetchFn: async (url) => {
+        if (url.includes("api.duckduckgo.com")) return jsonRes({ Heading: "India", AbstractURL: "https://example.org/wiki", AbstractText: "India abstract text." });
+        if (url.includes("lite.duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(outcome.source, "duckduckgo-instant-answer", "late rejection had no effect (and no unhandled rejection crashed the process)");
   });
 });
 
