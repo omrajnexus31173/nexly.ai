@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { projectInstructions, projects } from "@/db/schema";
 import { invokeModel, selectEligibleModels, summarizeProviderFailures, PROVIDER_ERROR_KIND_LABELS, type ChatMessage, type ProviderErrorKind, type ProviderFailureEntry } from "@/lib/ai/providers";
-import { classifyConversationalIntent, conversationalLocalResponse } from "@/lib/agent/intent";
+import { classifyConversationalIntent, conversationalLocalResponse, isWebSearchRequest } from "@/lib/agent/intent";
 import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
 import { safeProjectPath } from "@/lib/security";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
@@ -24,9 +24,9 @@ function buildSystemPrompt(project: typeof projects.$inferSelect, instructions: 
   return `${instructionsHierarchy(project, instructions)}
 You are NEXLY's software engineering agent working on "${project.name}" (${project.stack} stack).
 Operating mode: ${mode.toUpperCase()}.
-${mode === "plan" ? "Do NOT modify files. Inspect project files as needed and produce a concise architecture roadmap." : ""}
-${mode === "chat" ? "Read-only mode. You may use get_project_context, list_files, read_file, and search_files. Do NOT modify files. Answer greetings, thanks, casual remarks, and general questions directly without tool calls; use inspection tools only when the user asks about this project, its files, or its contents." : ""}
-${mode === "build" ? "Inspect existing files first. Preserve existing functionality. Use read_file/list_files before create_file/edit_file. Execute run_build at the end and report verified status only." : ""}
+${mode === "plan" ? "Do NOT modify files. Inspect project files as needed, use web_search for current external information when needed, and produce a concise architecture roadmap." : ""}
+${mode === "chat" ? "Read-only mode. You may use get_project_context, list_files, read_file, search_files, and web_search. Do NOT modify files. When the user asks you to search or look something up, or asks about current/external facts (news, people, places, prices, latest versions) that cannot be verified from this project, use web_search and answer from its results, citing the source URLs. Never say you have no search access while web_search is available; if it returns no results or fails, say so honestly and do not invent sources or facts. Answer greetings, thanks, casual remarks, and general questions directly without tool calls; use inspection tools only when the user asks about this project, its files, or its contents." : ""}
+${mode === "build" ? "Inspect existing files first. Preserve existing functionality. Use read_file/list_files before create_file/edit_file. You may use web_search for current documentation or external facts when needed. Execute run_build at the end and report verified status only." : ""}
 Keep generated code self-contained for browser preview: approved dependencies are react, react-dom, lucide-react. Do not invent test or deployment results.
 `;
 }
@@ -38,6 +38,9 @@ function localChatResponse(project: typeof projects.$inferSelect, prompt: string
   if (fileMatch) {
     const content = files[fileMatch];
     return `I inspected **${fileMatch}** (${content.split("\n").length} lines, ${(Buffer.byteLength(content) / 1024).toFixed(1)} KB).\n\n${content.slice(0, 900)}\n\n${content.length > 900 ? "Use the Code view to inspect the full file, or connect an AI provider in Settings for line-by-line architectural explanations." : ""}`;
+  }
+  if (isWebSearchRequest(prompt) && !/\b(files?|codebase|project)\b/.test(lower)) {
+    return "Web search needs an external AI provider — NEXLY Local Architect works offline and cannot browse the web, so I couldn't look that up. Switch to an external model (the model selector below, or Settings) and ask again, and I'll search and cite the sources.";
   }
   if (/issue|error|bug|diagnos|fix/.test(lower)) {
     return knownIssues.length
@@ -198,7 +201,7 @@ export async function runAgentSession(input: {
   } else {
     const messages: ChatMessage[] = [
       { role: "system", content: buildSystemPrompt(project, activeInstructions, mode) },
-      { role: "user", content: `Task: ${prompt}\n\nCurrent file list: ${Object.keys(fileMap).join(", ")}\n${mode === "plan" ? "Inspect files and respond with an architecture plan. Do not edit files." : mode === "chat" ? "Answer the user's message directly. Inspect project files only if they ask about this project or its files. Do not edit files." : "Inspect relevant files first, then make targeted edits with tools and run_build."}` },
+      { role: "user", content: `Task: ${prompt}\n\nCurrent file list: ${Object.keys(fileMap).join(", ")}\n${mode === "plan" ? "Inspect files and respond with an architecture plan. Do not edit files." : mode === "chat" ? "Answer the user's message directly. Inspect project files only if they ask about this project or its files. If they ask you to search or look something up, or need current/external information, call web_search and answer from its results with the source URLs cited. Do not edit files." : "Inspect relevant files first, then make targeted edits with tools and run_build."}` },
     ];
     let completed = false;
     for (const candidate of candidates) {
@@ -222,7 +225,7 @@ export async function runAgentSession(input: {
           }
           messages.push({ role: "assistant", content: providerResponse.text || "Using tools", toolCalls: providerResponse.toolCalls });
           for (const call of providerResponse.toolCalls) {
-            if (mode !== "build" && !["get_project_context", "list_files", "read_file", "search_files"].includes(call.name)) {
+            if (mode !== "build" && !["get_project_context", "list_files", "read_file", "search_files", "web_search"].includes(call.name)) {
               messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: `Tool ${call.name} is disabled in ${mode} mode.` });
               continue;
             }

@@ -4,6 +4,7 @@ import { type Project, projects } from "@/db/schema";
 import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
 import { isDestructivePath, safeProjectPath } from "@/lib/security";
 import { runProjectBuild } from "./build";
+import { searchWeb } from "./web-search";
 
 export type ToolExecutionResult = { ok: boolean; output: string; changedPaths?: string[] };
 
@@ -12,6 +13,7 @@ export const AGENT_TOOL_DEFINITIONS = [
   { name: "list_files", description: "List all source files in this project.", parameters: { type: "object", properties: {} } },
   { name: "read_file", description: "Read the full content of a source file before editing it.", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
   { name: "search_files", description: "Search all project files for a text query.", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+  { name: "web_search", description: "Search the public web for current or external information (news, people, places, prices, latest versions, documentation). Use it when the user asks you to search or look something up, or when the answer needs facts outside this project. Returns result titles, URLs and snippets — base your answer on these results and cite the URLs. If there are no results, say so; never invent sources.", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
   { name: "create_file", description: "Create a new source file at a safe relative path.", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } },
   { name: "edit_file", description: "Replace exact existing text in a file after inspecting it.", parameters: { type: "object", properties: { path: { type: "string" }, oldText: { type: "string" }, newText: { type: "string" } }, required: ["path", "oldText", "newText"] } },
   { name: "delete_file", description: "Delete a non-critical source file after creating a checkpoint.", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
@@ -48,6 +50,20 @@ export async function executeAgentTool(project: Project, name: string, args: Rec
         lines.forEach((line, index) => { if (line.toLowerCase().includes(query)) results.push(`${filePath}:${index + 1}: ${line.slice(0, 180)}`); });
       }
       return { ok: true, output: results.slice(0, 60).join("\n") || "No matches" };
+    }
+    case "web_search": {
+      const query = String(args.query || "").trim();
+      if (!query) return { ok: false, output: "Web search query is required" };
+      try {
+        const outcome = await searchWeb(query, { maxResults: Number(args.maxResults) || undefined });
+        if (!outcome.results.length) {
+          return { ok: true, output: JSON.stringify({ query: outcome.query, results: [], note: "Web search returned no results for this query. Tell the user no reliable web results were found; do not invent information or sources." }) };
+        }
+        return { ok: true, output: JSON.stringify({ query: outcome.query, source: outcome.source, results: outcome.results }) };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { ok: false, output: `Web search failed for "${query}": ${message}. Tell the user web search is unavailable right now; do not invent results.` };
+      }
     }
     case "create_file": {
       const filePath = safeRead(args.path);
