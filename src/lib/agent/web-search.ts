@@ -39,7 +39,7 @@ const USER_AGENT =
 const APP_USER_AGENT = "NEXLY-WebSearch/1.0 (https://nexlyai.vercel.app)";
 const OVERALL_DEADLINE_MS = 25_000;
 
-type FetchFn = (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string> }) => Promise<Response>;
+type FetchFn = (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: string }) => Promise<Response>;
 
 function clampMaxResults(value: number | undefined): number {
   if (!value || !Number.isFinite(value)) return DEFAULT_MAX_RESULTS;
@@ -161,9 +161,6 @@ function parseInstantAnswer(payload: unknown, maxResults: number): WebSearchResu
   return results.slice(0, clampMaxResults(maxResults));
 }
 
-// Fetches a response and reads its body under BOTH the timeout and a
-// byte cap. The timer stays armed until the body is fully consumed,
-// so a slow-trickle response cannot outlive the deadline.
 export function sanitizeHttpUrl(rawUrl: string): string | null {
   const cleaned = decodeHtmlEntities(rawUrl.trim());
   if (!cleaned || /[\s\u0000-\u001F\u007F]/.test(cleaned)) return null;
@@ -296,6 +293,55 @@ export function parseBraveSearchJson(payload: unknown, maxResults = DEFAULT_MAX_
   return results;
 }
 
+const BOT_CHALLENGE_TITLE_SIGNAL = /are you a robot|verify you are human|human verification|security check|unusual traffic|just a moment/i;
+const BOT_CHALLENGE_HEAD_SIGNAL = /anomaly-modal|anomalyChallenge|bots use duckduckgo|please solve the challenge|cf-chl|challenge-platform|are you a robot/i;
+
+// A 200 bot-challenge/CAPTCHA page must never be parsed as search
+// results. Detection is scoped to the &lt;title&gt; and the page head so
+// legitimate results merely mentioning e.g. "captcha" still parse.
+export function isBotChallengeHtml(html: string): boolean {
+  const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "";
+  if (BOT_CHALLENGE_TITLE_SIGNAL.test(title)) return true;
+  return BOT_CHALLENGE_HEAD_SIGNAL.test(html.slice(0, 4000));
+}
+
+function assertNotBotChallenge(html: string): void {
+  if (isBotChallengeHtml(html)) throw new Error("returned HTTP 200 bot-challenge/CAPTCHA page");
+}
+
+// Deterministic backstop for the prompt-level "never put secrets in
+// search queries" rule: credential-shaped queries are refused before
+// any network call. Long random-looking tokens count only with >=3
+// character classes and not hex-only (so plain git SHAs still work).
+export function containsSecretLikeQuery(query: string): boolean {
+  if (/(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|Bearer\s+\S+|(password|passwd|api[_-]?key|apikey|secret|access[_-]?token)\s*[:=]\s*\S+)/i.test(query)) return true;
+  const tokens = query.match(/[A-Za-z0-9_-]{40,}/g) || [];
+  return tokens.some((token) => {
+    if (/^[0-9a-fA-F]+$/.test(token)) return false;
+    const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[_-]/].filter((re) => re.test(token)).length;
+    return classes >= 3;
+  });
+}
+
+const WIKIPEDIA_SKIP_SIGNAL = /\b(price|prices|cost|buy|near me|nearby|weather|forecast|news|latest|today|tonight|ticket|tickets|open now|opening hours|menu|recipe|how to|download|salary)\b/i;
+
+// Wikipedia is an encyclopedic fallback only — never present it as
+// general search coverage for transactional/local/current queries.
+export function isWikipediaAppropriateQuery(query: string): boolean {
+  return !WIKIPEDIA_SKIP_SIGNAL.test(query);
+}
+
+// Redirect targets must stay on the known search-provider hosts.
+// This is the SSRF guard: a compromised/misbehaving endpoint cannot
+// redirect the server fetch to private/local/metadata addresses
+// (169.254.169.254, localhost, internal services) — those Locations
+// are rejected without ever being requested.
+const REDIRECT_ALLOWED_HOST_SUFFIXES = ["duckduckgo.com", "bing.com", "yahoo.com", "mojeek.com", "wikipedia.org", "brave.com"];
+
+// Fetches a response and reads its body under BOTH the timeout and a
+// byte cap. The timer stays armed until the body is fully consumed,
+// so a slow-trickle response cannot outlive the deadline. Redirects
+// are followed manually (max 3 hops) with host allowlisting above.
 async function fetchCappedText(
   fetchFn: FetchFn,
   url: string,
@@ -304,156 +350,184 @@ async function fetchCappedText(
   maxBytes: number,
   userAgent?: string,
   extraHeaders?: Record<string, string>,
+  externalSignal?: AbortSignal,
 ): Promise<string> {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchFn(url, {
-      signal: controller.signal,
-      headers: { "User-Agent": userAgent || USER_AGENT, Accept: accept, ...(extraHeaders || {}) },
-    });
-    if (!response.ok) throw new Error(`returned HTTP ${response.status}`);
-    const declared = Number(response.headers?.get?.("content-length") || "");
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      throw new Error(`Response exceeded size limit (${maxBytes} bytes)`);
-    }
-    if (!response.body) {
-      const text = await response.text();
-      if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    if (externalSignal?.aborted) throw new Error("aborted");
+    let currentUrl = url;
+    for (let hop = 0; hop <= 3; hop += 1) {
+      const response = await fetchFn(currentUrl, {
+        signal: controller.signal,
+        headers: { "User-Agent": userAgent || USER_AGENT, Accept: accept, ...(extraHeaders || {}) },
+        redirect: "manual",
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers?.get?.("location");
+        await response.body?.cancel().catch(() => undefined);
+        if (!location) throw new Error(`returned HTTP ${response.status}`);
+        if (hop === 3) throw new Error("Too many redirects");
+        let next: URL;
+        try {
+          next = new URL(location, currentUrl);
+        } catch {
+          throw new Error("Invalid redirect location");
+        }
+        const hostAllowed = REDIRECT_ALLOWED_HOST_SUFFIXES.some((suffix) => next.hostname === suffix || next.hostname.endsWith(`.${suffix}`));
+        if (next.protocol !== "https:" || !hostAllowed) throw new Error(`Disallowed redirect to ${next.hostname}`);
+        currentUrl = next.toString();
+        continue;
+      }
+      if (!response.ok) throw new Error(`returned HTTP ${response.status}`);
+      const declared = Number(response.headers?.get?.("content-length") || "");
+      if (Number.isFinite(declared) && declared > maxBytes) {
         throw new Error(`Response exceeded size limit (${maxBytes} bytes)`);
       }
-      return text;
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let total = 0;
-    let out = "";
-    for (;;) {
-      if (controller.signal.aborted) throw new Error(`Timed out after ${timeoutMs}ms`);
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => undefined);
+      if (!response.body) {
+        const text = await response.text();
+        if (new TextEncoder().encode(text).byteLength > maxBytes) {
           throw new Error(`Response exceeded size limit (${maxBytes} bytes)`);
         }
-        out += decoder.decode(value, { stream: true });
+        return text;
       }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let total = 0;
+      let out = "";
+      for (;;) {
+        if (controller.signal.aborted) throw new Error(`Timed out after ${timeoutMs}ms`);
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error(`Response exceeded size limit (${maxBytes} bytes)`);
+          }
+          out += decoder.decode(value, { stream: true });
+        }
+      }
+      out += decoder.decode();
+      return out;
     }
-    out += decoder.decode();
-    return out;
+    throw new Error("Too many redirects");
   } catch (error) {
+    if (externalSignal?.aborted) throw new Error("aborted");
     if (controller.signal.aborted) throw new Error(`Timed out after ${timeoutMs}ms`);
     throw error;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
 }
 
 export async function searchWeb(
   rawQuery: string,
-  options: { maxResults?: number; fetchFn?: FetchFn; timeoutMs?: number; maxBytes?: number; braveApiKey?: string } = {},
+  options: { maxResults?: number; fetchFn?: FetchFn; timeoutMs?: number; maxBytes?: number; braveApiKey?: string; signal?: AbortSignal; overallDeadlineMs?: number } = {},
 ): Promise<WebSearchOutcome> {
   const query = Array.from(rawQuery.trim().replace(/\s+/g, " ")).slice(0, MAX_QUERY_CHARS).join("").trim();
   if (!query) throw new Error("Search query is required");
+  if (containsSecretLikeQuery(query)) {
+    throw new Error("Refused: query appears to contain credentials or a secret and was not sent to external search providers");
+  }
   const maxResults = clampMaxResults(options.maxResults);
   const maxBytes = clampMaxBytes(options.maxBytes);
   const fetchFn: FetchFn = options.fetchFn || (globalThis.fetch as FetchFn);
   const perAttemptTimeout = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 6_000;
+  const overallDeadlineMs = options.overallDeadlineMs && options.overallDeadlineMs > 0
+    ? Math.min(options.overallDeadlineMs, OVERALL_DEADLINE_MS)
+    : OVERALL_DEADLINE_MS;
   // Optional: a free-tier Brave key in the server env (never required,
-  // never committed). Skipped entirely when unset.
-  const braveApiKey = options.braveApiKey ?? process.env.BRAVE_SEARCH_API_KEY;
+  // never committed). Skipped entirely when unset. Injected fetchFn
+  // (tests) never reads the env, keeping tests deterministic.
+  const braveApiKey = options.braveApiKey ?? (options.fetchFn ? undefined : process.env.BRAVE_SEARCH_API_KEY);
   const errors: string[] = [];
   let responded = 0;
   const startedAt = Date.now();
+  const signal = options.signal;
 
   interface Attempt {
     source: WebSearchOutcome["source"];
     label: string;
     run: (timeoutMs: number) => Promise<WebSearchResult[]>;
   }
+  const htmlAttempt = (label: string, url: string, parse: (html: string) => WebSearchResult[]): Attempt => ({
+    source: label === "DuckDuckGo Lite" ? "duckduckgo-lite" : label === "Bing" ? "bing" : label === "Yahoo" ? "yahoo" : "mojeek",
+    label,
+    run: async (timeoutMs) => {
+      const text = await fetchCappedText(fetchFn, url, timeoutMs, "text/html", maxBytes, undefined, undefined, signal);
+      assertNotBotChallenge(text);
+      return parse(text);
+    },
+  });
+  const jsonAttempt = (source: Attempt["source"], label: string, url: string, parse: (payload: unknown) => WebSearchResult[], userAgent: string, extraHeaders?: Record<string, string>): Attempt => ({
+    source,
+    label,
+    run: async (timeoutMs) => {
+      const text = await fetchCappedText(fetchFn, url, timeoutMs, "application/json", maxBytes, userAgent, extraHeaders, signal);
+      assertNotBotChallenge(text);
+      return parse(JSON.parse(text));
+    },
+  });
+
   const attempts: Attempt[] = [];
   if (braveApiKey) {
-    attempts.push({
-      source: "brave",
-      label: "Brave Search",
-      run: async (timeoutMs) => parseBraveSearchJson(
-        JSON.parse(await fetchCappedText(fetchFn, `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`, timeoutMs, "application/json", maxBytes, APP_USER_AGENT, { "X-Subscription-Token": braveApiKey })),
-        maxResults,
-      ),
-    });
+    attempts.push(jsonAttempt(
+      "brave",
+      "Brave Search",
+      `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`,
+      (payload) => parseBraveSearchJson(payload, maxResults),
+      APP_USER_AGENT,
+      { "X-Subscription-Token": braveApiKey },
+    ));
   }
   attempts.push(
-    {
-      source: "duckduckgo-lite",
-      label: "DuckDuckGo Lite",
-      run: async (timeoutMs) => parseDuckDuckGoLiteHtml(
-        await fetchCappedText(fetchFn, `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`, timeoutMs, "text/html", maxBytes),
-        maxResults,
-      ),
-    },
-    {
-      source: "duckduckgo-instant-answer",
-      label: "DuckDuckGo Instant Answer",
-      run: async (timeoutMs) => parseInstantAnswer(
-        JSON.parse(await fetchCappedText(fetchFn, `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`, timeoutMs, "application/json", maxBytes, APP_USER_AGENT)),
-        maxResults,
-      ),
-    },
-    {
-      source: "bing",
-      label: "Bing",
-      run: async (timeoutMs) => parseBingHtml(
-        await fetchCappedText(fetchFn, `https://www.bing.com/search?q=${encodeURIComponent(query)}`, timeoutMs, "text/html", maxBytes),
-        maxResults,
-      ),
-    },
-    {
-      source: "yahoo",
-      label: "Yahoo",
-      run: async (timeoutMs) => parseYahooHtml(
-        await fetchCappedText(fetchFn, `https://search.yahoo.com/search?p=${encodeURIComponent(query)}`, timeoutMs, "text/html", maxBytes),
-        maxResults,
-      ),
-    },
-    {
-      source: "mojeek",
-      label: "Mojeek",
-      run: async (timeoutMs) => parseMojeekHtml(
-        await fetchCappedText(fetchFn, `https://www.mojeek.com/search?q=${encodeURIComponent(query)}`, timeoutMs, "text/html", maxBytes),
-        maxResults,
-      ),
-    },
-    {
-      source: "wikipedia",
-      label: "Wikipedia",
-      run: async (timeoutMs) => parseWikipediaSearchJson(
-        JSON.parse(await fetchCappedText(fetchFn, `https://en.wikipedia.org/w/api.php?${new URLSearchParams({
-          action: "query",
-          format: "json",
-          formatversion: "2",
-          generator: "search",
-          gsrsearch: query,
-          gsrlimit: String(maxResults),
-          prop: "extracts|info",
-          inprop: "url",
-          exintro: "1",
-          explaintext: "1",
-        }).toString()}`, timeoutMs, "application/json", maxBytes, APP_USER_AGENT)),
-        maxResults,
-      ),
-    },
+    htmlAttempt("DuckDuckGo Lite", `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`, (html) => parseDuckDuckGoLiteHtml(html, maxResults)),
+    jsonAttempt(
+      "duckduckgo-instant-answer",
+      "DuckDuckGo Instant Answer",
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+      (payload) => parseInstantAnswer(payload, maxResults),
+      APP_USER_AGENT,
+    ),
+    htmlAttempt("Bing", `https://www.bing.com/search?q=${encodeURIComponent(query)}`, (html) => parseBingHtml(html, maxResults)),
+    htmlAttempt("Yahoo", `https://search.yahoo.com/search?p=${encodeURIComponent(query)}`, (html) => parseYahooHtml(html, maxResults)),
+    htmlAttempt("Mojeek", `https://www.mojeek.com/search?q=${encodeURIComponent(query)}`, (html) => parseMojeekHtml(html, maxResults)),
   );
+  if (isWikipediaAppropriateQuery(query)) {
+    attempts.push(jsonAttempt(
+      "wikipedia",
+      "Wikipedia",
+      `https://en.wikipedia.org/w/api.php?${new URLSearchParams({
+        action: "query",
+        format: "json",
+        formatversion: "2",
+        generator: "search",
+        gsrsearch: query,
+        gsrlimit: String(maxResults),
+        prop: "extracts|info",
+        inprop: "url",
+        exintro: "1",
+        explaintext: "1",
+      }).toString()}`,
+      (payload) => parseWikipediaSearchJson(payload, maxResults),
+      APP_USER_AGENT,
+    ));
+  }
 
   for (const attempt of attempts) {
-    const remaining = OVERALL_DEADLINE_MS - (Date.now() - startedAt);
+    if (signal?.aborted) throw new Error("Web search aborted");
+    const remaining = overallDeadlineMs - (Date.now() - startedAt);
     if (remaining <= 0) break;
     try {
       const results = await attempt.run(Math.min(perAttemptTimeout, remaining));
       responded += 1;
       if (results.length) return { query, source: attempt.source, results };
     } catch (error) {
+      if (signal?.aborted) throw new Error("Web search aborted");
       errors.push(`${attempt.label} ${error instanceof Error ? error.message : String(error)}`);
     }
   }
