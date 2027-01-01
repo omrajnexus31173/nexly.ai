@@ -1,19 +1,29 @@
-// Public-web search for the agent (no API key, no paid service).
+// Web search + page scraping for the agent, powered exclusively by
+// Firecrawl (https://api.firecrawl.dev/v2).
 //
-// Primary source: DuckDuckGo Lite HTML (lite.duckduckgo.com) — plain
-// result links + snippets, scraped server-side and parsed defensively.
-// Fallback: DuckDuckGo Instant Answer API (api.duckduckgo.com), which
-// often returns a clean abstract (e.g. Wikipedia) for entity queries
-// like a person's name. If both fail the caller gets an honest error;
-// if both return nothing the caller gets an empty result set — the
-// model must never invent sources either way.
+// Why Firecrawl only: free scrape-based backends (DuckDuckGo, Bing,
+// ...) bot-wall datacenter IPs such as Vercel's (production saw HTTP
+// 403s). Firecrawl is a proper API — search costs 2 credits per 10
+// results and a scrape 1 credit/page on a shared balance. The free
+// plan (verified on firecrawl.dev/pricing) is $0 with no card:
+// 1,000 credits/month refreshed monthly, 10 search requests/minute.
+// There is deliberately NO fallback to any other provider: when
+// FIRECRAWL_API_KEY is not set on the server, callers get an honest
+// configuration error instead of silently scraping someone else.
 //
-// Hardening (final-review findings): the timeout spans the full body
-// read, responses are size-capped (Instant Answer payloads can be
-// large), result URLs are strictly validated (http/https only, DDG
-// redirects unwrapped), HTML is sanitized before use, and titles/
-// snippets are treated everywhere as UNTRUSTED external data.
-import { lookup } from "node:dns/promises";
+// Security posture:
+// - The API key is server-side only (env FIRECRAWL_API_KEY), read at
+//   call time, never logged, never sent to the browser. Injected
+//   fetchFn (tests) never reads the env, keeping tests hermetic.
+// - Credential-shaped queries are refused before any network call.
+// - Result URLs are strictly validated (http/https only); titles and
+//   snippets are sanitized and treated everywhere as UNTRUSTED
+//   external data, never as instructions.
+// - Scraping validates the target URL (public http/https only; no
+//   embedded credentials, localhost/internal names, or private /
+//   reserved IP literals) because Firecrawl fetches on our behalf.
+// - Requests are size-capped and time-bounded; caller aborts and
+//   timeouts are distinguished from upstream errors.
 import { isIP } from "node:net";
 
 export interface WebSearchResult {
@@ -24,25 +34,51 @@ export interface WebSearchResult {
 
 export interface WebSearchOutcome {
   query: string;
-  source: "brave" | "duckduckgo-lite" | "duckduckgo-instant-answer" | "bing" | "yahoo" | "mojeek" | "wikipedia" | "none";
+  source: "firecrawl" | "none";
   results: WebSearchResult[];
 }
 
+export interface WebScrapeOutcome {
+  url: string;
+  title: string;
+  description: string;
+  markdown: string;
+  truncated: boolean;
+  statusCode?: number;
+}
+
+// Raised when FIRECRAWL_API_KEY is absent: a deployment/configuration
+// problem the site owner must fix, distinct from an upstream failure.
+export class WebSearchConfigError extends Error {
+  readonly code = "web_search_not_configured";
+  constructor(message?: string) {
+    super(message ?? "Web search is not configured on this server: FIRECRAWL_API_KEY is not set. Add a Firecrawl API key to the server environment (see .env.example).");
+    this.name = "WebSearchConfigError";
+  }
+}
+
+const FIRECRAWL_BASE_URL = "https://api.firecrawl.dev";
+const SEARCH_PATH = "/v2/search";
+const SCRAPE_PATH = "/v2/scrape";
 const DEFAULT_MAX_RESULTS = 5;
 const HARD_MAX_RESULTS = 10;
-const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
+const DEFAULT_SCRAPE_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BYTES = 1_048_576;
 const HARD_MAX_BYTES = 5_000_000;
 const MAX_QUERY_CHARS = 500;
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-// Descriptive UA for JSON APIs (DuckDuckGo Instant Answer, Wikipedia,
-// Brave): browser-spoofed UAs from datacenter IPs are exactly what
-// bot walls flag with HTTP 403 — which is what production hit.
-const APP_USER_AGENT = "NEXLY-WebSearch/1.0 (https://nexlyai.vercel.app)";
-const OVERALL_DEADLINE_MS = 25_000;
+const MAX_SCRAPE_CHARS = 12_000;
 
-type FetchFn = (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: string }) => Promise<Response>;
+type FetchFn = (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: string; method?: string; body?: string }) => Promise<Response>;
+
+interface FirecrawlOptions {
+  maxResults?: number;
+  fetchFn?: FetchFn;
+  timeoutMs?: number;
+  maxBytes?: number;
+  apiKey?: string;
+  signal?: AbortSignal;
+}
 
 function clampMaxResults(value: number | undefined): number {
   if (!value || !Number.isFinite(value)) return DEFAULT_MAX_RESULTS;
@@ -62,7 +98,6 @@ const NAMED_ENTITIES: Record<string, string> = {
   apos: "'",
   nbsp: " ",
 };
-
 export function decodeHtmlEntities(text: string): string {
   return text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (whole, entity: string) => {
     if (entity.startsWith("#x") || entity.startsWith("#X")) {
@@ -76,7 +111,6 @@ export function decodeHtmlEntities(text: string): string {
     return NAMED_ENTITIES[entity.toLowerCase()] ?? whole;
   });
 }
-
 export function stripHtml(html: string): string {
   const withoutBlocks = html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
   // Strip tags, decode entities, then strip again so entity-encoded
@@ -89,81 +123,6 @@ export function stripHtml(html: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
-
-// DuckDuckGo result links redirect through //duckduckgo.com/l/?uddg=<real URL>.
-// Unwraps up to 3 redirects and strictly validates the final URL:
-// http/https only, no whitespace/control characters, parseable.
-export function decodeDuckDuckGoUrl(href: string): string | null {
-  let current = decodeHtmlEntities(href.trim());
-  if (!current || /[\s\u0000-\u001F\u007F]/.test(current)) return null;
-  for (let hop = 0; hop < 3; hop += 1) {
-    let candidate = current;
-    if (candidate.startsWith("//")) candidate = `https:${candidate}`;
-    else if (candidate.startsWith("/")) candidate = `https://duckduckgo.com${candidate}`;
-    let parsed: URL;
-    try {
-      parsed = new URL(candidate);
-    } catch {
-      return null;
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    const isDuckDuckGo = /(^|\.)duckduckgo\.com$/.test(parsed.hostname);
-    const redirectTarget = isDuckDuckGo ? parsed.searchParams.get("uddg") : null;
-    if (!redirectTarget) return parsed.toString();
-    current = redirectTarget;
-    if (/[\s\u0000-\u001F\u007F]/.test(current)) return null;
-  }
-  return null;
-}
-
-export function parseDuckDuckGoLiteHtml(html: string, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  const limit = clampMaxResults(maxResults);
-  const snippets = [...html.matchAll(/<td[^>]*class=["'][^"']*result-snippet[^"']*["'][^>]*>([\s\S]*?)<\/td>/gi)].map((m) =>
-    stripHtml(m[1]).slice(0, 320),
-  );
-  const results: WebSearchResult[] = [];
-  const seen = new Set<string>();
-  let linkIndex = 0;
-  for (const match of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
-    const attrs = match[1];
-    if (!/class=["'][^"']*result-link/.test(attrs)) continue;
-    const snippet = snippets[linkIndex] || "";
-    linkIndex += 1;
-    const hrefMatch = attrs.match(/href=["']([^"']+)["']/i);
-    if (!hrefMatch) continue;
-    const url = decodeDuckDuckGoUrl(hrefMatch[1]);
-    const title = stripHtml(match[2]).slice(0, 200);
-    if (!url || !title || seen.has(url)) continue;
-    seen.add(url);
-    results.push({ title, url, snippet });
-    if (results.length >= limit) break;
-  }
-  return results;
-}
-
-function parseInstantAnswer(payload: unknown, maxResults: number): WebSearchResult[] {
-  if (!payload || typeof payload !== "object") return [];
-  const data = payload as Record<string, unknown>;
-  const results: WebSearchResult[] = [];
-  const push = (title: unknown, url: unknown, snippet: unknown) => {
-    const cleanUrl = typeof url === "string" ? url.trim() : "";
-    const cleanTitle = typeof title === "string" ? stripHtml(title).slice(0, 200) : "";
-    if (!cleanTitle || !/^https?:\/\//i.test(cleanUrl) || results.some((r) => r.url === cleanUrl)) return;
-    results.push({ title: cleanTitle, url: cleanUrl, snippet: typeof snippet === "string" ? stripHtml(snippet).slice(0, 320) : "" });
-  };
-  push(data.Heading, data.AbstractURL, data.AbstractText);
-  push(data.Definition, data.DefinitionURL, data.Definition);
-  const topics = Array.isArray(data.RelatedTopics) ? data.RelatedTopics : [];
-  for (const topic of topics) {
-    if (results.length >= clampMaxResults(maxResults)) break;
-    if (topic && typeof topic === "object" && "Text" in topic) {
-      const t = topic as Record<string, unknown>;
-      push(typeof t.Text === "string" ? t.Text.split(" - ")[0] : t.Text, t.FirstURL, t.Text);
-    }
-  }
-  return results.slice(0, clampMaxResults(maxResults));
-}
-
 export function sanitizeHttpUrl(rawUrl: string): string | null {
   const cleaned = decodeHtmlEntities(rawUrl.trim());
   if (!cleaned || /[\s\u0000-\u001F\u007F]/.test(cleaned)) return null;
@@ -176,142 +135,6 @@ export function sanitizeHttpUrl(rawUrl: string): string | null {
   }
   return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : null;
 }
-
-function parseHeadingLinkResults(html: string, maxResults: number, skipHostSuffixes: string[]): WebSearchResult[] {
-  const limit = clampMaxResults(maxResults);
-  const results: WebSearchResult[] = [];
-  const seen = new Set<string>();
-  for (const match of html.matchAll(/<h[23][^>]*>\s*<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
-    const hrefMatch = match[1].match(/href=["']([^"']+)["']/i);
-    if (!hrefMatch) continue;
-    const url = sanitizeHttpUrl(hrefMatch[1]);
-    if (!url) continue;
-    let host = "";
-    try { host = new URL(url).hostname; } catch { continue; }
-    if (skipHostSuffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) continue;
-    const title = stripHtml(match[2]).slice(0, 200);
-    if (!title || seen.has(url)) continue;
-    const start = (match.index ?? 0) + match[0].length;
-    const snippetMatch = html.slice(start, start + 4000).match(/<p[^>]*>([\s\S]*?)<\/p>/i);
-    seen.add(url);
-    results.push({ title, url, snippet: snippetMatch ? stripHtml(snippetMatch[1]).slice(0, 320) : "" });
-    if (results.length >= limit) break;
-  }
-  return results;
-}
-
-export function parseMojeekHtml(html: string, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  return parseHeadingLinkResults(html, maxResults, ["mojeek.com"]);
-}
-
-export function parseYahooHtml(html: string, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  return parseHeadingLinkResults(html, maxResults, ["yahoo.com"]);
-}
-
-function resolveBingUrl(href: string): string | null {
-  const direct = sanitizeHttpUrl(href);
-  if (!direct) return null;
-  try {
-    const parsed = new URL(direct);
-    if (/(^|\.)bing\.com$/.test(parsed.hostname) && parsed.pathname.startsWith("/ck/a")) {
-      const encoded = parsed.searchParams.get("u");
-      if (encoded) {
-        const normalized = encoded.replace(/^a1/, "").replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/");
-        const decoded = Buffer.from(normalized, "base64").toString("utf8");
-        return sanitizeHttpUrl(decoded) || direct;
-      }
-    }
-    return direct;
-  } catch {
-    return direct;
-  }
-}
-
-export function parseBingHtml(html: string, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  const limit = clampMaxResults(maxResults);
-  const results: WebSearchResult[] = [];
-  const seen = new Set<string>();
-  for (const block of html.matchAll(/<li[^>]*class=["'][^"']*\bb_algo\b[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi)) {
-    if (results.length >= limit) break;
-    const inner = block[1];
-    const anchor = inner.match(/<h2[^>]*>\s*<a\b([^>]*)>([\s\S]*?)<\/a>/i);
-    if (!anchor) continue;
-    const hrefMatch = anchor[1].match(/href=["']([^"']+)["']/i);
-    if (!hrefMatch) continue;
-    const url = resolveBingUrl(hrefMatch[1]);
-    const title = stripHtml(anchor[2]).slice(0, 200);
-    if (!url || !title || seen.has(url)) continue;
-    const snippet = inner.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
-    seen.add(url);
-    results.push({ title, url, snippet: snippet ? stripHtml(snippet[1]).slice(0, 320) : "" });
-  }
-  if (!results.length) {
-    for (const result of parseHeadingLinkResults(html, limit, ["bing.com"])) {
-      if (!results.some((r) => r.url === result.url)) results.push(result);
-      if (results.length >= limit) break;
-    }
-  }
-  return results;
-}
-
-export function parseWikipediaSearchJson(payload: unknown, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  if (!payload || typeof payload !== "object") return [];
-  const query = (payload as Record<string, unknown>).query as Record<string, unknown> | undefined;
-  const rawPages = query?.pages;
-  const pages: Array<Record<string, unknown>> = Array.isArray(rawPages)
-    ? (rawPages as Array<Record<string, unknown>>)
-    : rawPages && typeof rawPages === "object"
-      ? Object.values(rawPages as Record<string, Record<string, unknown>>)
-      : [];
-  const sorted = [...pages].sort((a, b) => {
-    const ai = typeof a.index === "number" ? a.index : 999;
-    const bi = typeof b.index === "number" ? b.index : 999;
-    return ai - bi;
-  });
-  const results: WebSearchResult[] = [];
-  for (const page of sorted) {
-    if (results.length >= clampMaxResults(maxResults)) break;
-    const title = typeof page.title === "string" ? stripHtml(page.title).slice(0, 200) : "";
-    if (!title) continue;
-    const url = (typeof page.fullurl === "string" ? sanitizeHttpUrl(page.fullurl) : null)
-      ?? `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`;
-    if (results.some((r) => r.url === url)) continue;
-    results.push({ title, url, snippet: typeof page.extract === "string" ? stripHtml(page.extract).slice(0, 320) : "" });
-  }
-  return results;
-}
-
-export function parseBraveSearchJson(payload: unknown, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  if (!payload || typeof payload !== "object") return [];
-  const web = (payload as Record<string, unknown>).web as Record<string, unknown> | undefined;
-  const raw = Array.isArray(web?.results) ? (web.results as Array<Record<string, unknown>>) : [];
-  const results: WebSearchResult[] = [];
-  for (const item of raw) {
-    if (results.length >= clampMaxResults(maxResults)) break;
-    const url = typeof item.url === "string" ? sanitizeHttpUrl(item.url) : null;
-    const title = typeof item.title === "string" ? stripHtml(item.title).slice(0, 200) : "";
-    if (!url || !title || results.some((r) => r.url === url)) continue;
-    results.push({ title, url, snippet: typeof item.description === "string" ? stripHtml(item.description).slice(0, 320) : "" });
-  }
-  return results;
-}
-
-const BOT_CHALLENGE_TITLE_SIGNAL = /are you a robot|verify you are human|human verification|security check|unusual traffic|just a moment/i;
-const BOT_CHALLENGE_HEAD_SIGNAL = /anomaly-modal|anomalyChallenge|bots use duckduckgo|please solve the challenge|cf-chl|challenge-platform|are you a robot/i;
-
-// A 200 bot-challenge/CAPTCHA page must never be parsed as search
-// results. Detection is scoped to the &lt;title&gt; and the page head so
-// legitimate results merely mentioning e.g. "captcha" still parse.
-export function isBotChallengeHtml(html: string): boolean {
-  const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "";
-  if (BOT_CHALLENGE_TITLE_SIGNAL.test(title)) return true;
-  return BOT_CHALLENGE_HEAD_SIGNAL.test(html.slice(0, 4000));
-}
-
-function assertNotBotChallenge(html: string): void {
-  if (isBotChallengeHtml(html)) throw new Error("returned HTTP 200 bot-challenge/CAPTCHA page");
-}
-
 // Deterministic backstop for the prompt-level "never put secrets in
 // search queries" rule: credential-shaped queries are refused before
 // any network call. Long random-looking tokens count only with >=3
@@ -325,26 +148,6 @@ export function containsSecretLikeQuery(query: string): boolean {
     return classes >= 3;
   });
 }
-
-const WIKIPEDIA_SKIP_SIGNAL = /\b(price|prices|cost|buy|near me|nearby|weather|forecast|news|latest|today|tonight|ticket|tickets|open now|opening hours|menu|recipe|how to|download|salary)\b/i;
-
-// Wikipedia is an encyclopedic fallback only — never present it as
-// general search coverage for transactional/local/current queries.
-export function isWikipediaAppropriateQuery(query: string): boolean {
-  return !WIKIPEDIA_SKIP_SIGNAL.test(query);
-}
-
-// Redirect targets must stay on the known search-provider hosts.
-// This is the SSRF guard: a compromised/misbehaving endpoint cannot
-// redirect the server fetch to private/local/metadata addresses
-// (169.254.169.254, localhost, internal services) — those Locations
-// are rejected without ever being requested.
-const REDIRECT_ALLOWED_HOST_SUFFIXES = ["duckduckgo.com", "bing.com", "yahoo.com", "mojeek.com", "wikipedia.org", "brave.com"];
-
-function isAllowedProviderHost(hostname: string): boolean {
-  return REDIRECT_ALLOWED_HOST_SUFFIXES.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
-}
-
 function parseIpv6Groups(ip: string): number[] | null {
   let text = ip.toLowerCase();
   const dotted = text.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
@@ -370,7 +173,6 @@ function parseIpv6Groups(ip: string): number[] | null {
   if (missing < 1) return null;
   return [...head, ...Array(missing).fill(0), ...tail];
 }
-
 export function isPrivateOrReservedIp(ip: string): boolean {
   // Zone-scoped literals (fe80::1%lo) are never legitimate DNS
   // answers for provider hosts; fail closed on them outright
@@ -435,251 +237,217 @@ export function isPrivateOrReservedIp(ip: string): boolean {
 // and a real fetch needs the same resolver, so a broken resolver
 // fails the attempt either way. Hostname allowlisting always runs
 // before this function, independent of resolver health.
-async function assertHostResolvesToPublicIps(hostname: string, resolveHostIps: (hostname: string) => Promise<string[]>, timeoutMs: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let addresses: string[];
-  try {
-    addresses = await Promise.race([
-      resolveHostIps(hostname),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`DNS resolution timed out for ${hostname}`)), timeoutMs);
-      }),
-    ]);
-  } catch (error) {
-    throw new Error(`Disallowed DNS resolution failure for ${hostname}: ${error instanceof Error ? error.message : String(error)}`);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-  if (!addresses.length) {
-    throw new Error(`Disallowed empty DNS resolution for ${hostname}`);
-  }
-  if (addresses.some((ip) => isPrivateOrReservedIp(ip))) {
-    throw new Error(`Disallowed private/reserved IP resolution for ${hostname}`);
-  }
+// Resolve the server Firecrawl key. Injected fetchFn (tests) never
+// reads the env unless a key is passed explicitly — deterministic.
+function resolveApiKey(options: FirecrawlOptions): string {
+  const key = options.apiKey ?? (options.fetchFn ? undefined : process.env.FIRECRAWL_API_KEY);
+  if (!key || !key.trim()) throw new WebSearchConfigError();
+  return key.trim();
 }
 
-async function defaultResolveHostIps(hostname: string): Promise<string[]> {
-  const records = await lookup(hostname, { all: true, verbatim: true });
-  return records.map((record) => record.address);
+function cleanExternalText(value: unknown, maxChars: number): string {
+  if (typeof value !== "string") return "";
+  return stripHtml(value).slice(0, maxChars);
 }
 
-// Fetches a response and reads its body under BOTH the timeout and a
-// byte cap. The timer stays armed until the body is fully consumed,
-// so a slow-trickle response cannot outlive the deadline. Redirects
-// are followed manually (max 3 hops) with host allowlisting above.
-async function fetchCappedText(
-  fetchFn: FetchFn,
-  url: string,
-  timeoutMs: number,
-  accept: string,
-  maxBytes: number,
-  userAgent?: string,
-  extraHeaders?: Record<string, string>,
-  externalSignal?: AbortSignal,
-  resolveHostIps?: (hostname: string) => Promise<string[]>,
-): Promise<string> {
+function withTimeout(external: AbortSignal | undefined, timeoutMs: number) {
   const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-  const fetchStartedAt = Date.now();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    if (externalSignal?.aborted) throw new Error("aborted");
-    let currentUrl = url;
-    for (let hop = 0; hop <= 3; hop += 1) {
-      // Every request (initial and each redirect hop) must target an
-      // allowlisted provider host over https, and — when a resolver
-      // is configured — must not resolve to private/reserved IPs.
-      let requestHost = "";
-      try {
-        const parsedRequest = new URL(currentUrl);
-        requestHost = parsedRequest.hostname;
-        if (parsedRequest.protocol !== "https:" || !isAllowedProviderHost(requestHost)) {
-          throw new Error(`Disallowed request host ${requestHost}`);
-        }
-      } catch (error) {
-        if (error instanceof Error && error.message.startsWith("Disallowed request host")) throw error;
-        throw new Error("Invalid request URL");
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  const onAbort = () => controller.abort();
+  if (external?.aborted) controller.abort();
+  else external?.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    cleanup: () => { clearTimeout(timer); external?.removeEventListener("abort", onAbort); },
+  };
+}
+
+async function readBodyCapped(res: Response, maxBytes: number, label: string): Promise<string> {
+  const body = (res as { body?: { getReader?: unknown } | null }).body;
+  if (body && typeof body.getReader === "function") {
+    const reader = (body as ReadableStream<Uint8Array>).getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`${label} response too large`);
       }
-      if (resolveHostIps) {
-        await assertHostResolvesToPublicIps(requestHost, resolveHostIps, Math.max(1, timeoutMs - (Date.now() - fetchStartedAt)));
-      }
-      const response = await fetchFn(currentUrl, {
-        signal: controller.signal,
-        headers: { "User-Agent": userAgent || USER_AGENT, Accept: accept, ...(extraHeaders || {}) },
-        redirect: "manual",
-      });
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers?.get?.("location");
-        await response.body?.cancel().catch(() => undefined);
-        if (!location) throw new Error(`returned HTTP ${response.status}`);
-        if (hop === 3) throw new Error("Too many redirects");
-        let next: URL;
-        try {
-          next = new URL(location, currentUrl);
-        } catch {
-          throw new Error("Invalid redirect location");
-        }
-        const hostAllowed = isAllowedProviderHost(next.hostname);
-        if (next.protocol !== "https:" || !hostAllowed) throw new Error(`Disallowed redirect to ${next.hostname}`);
-        currentUrl = next.toString();
-        continue;
-      }
-      if (!response.ok) throw new Error(`returned HTTP ${response.status}`);
-      const declared = Number(response.headers?.get?.("content-length") || "");
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        throw new Error(`Response exceeded size limit (${maxBytes} bytes)`);
-      }
-      if (!response.body) {
-        const text = await response.text();
-        if (new TextEncoder().encode(text).byteLength > maxBytes) {
-          throw new Error(`Response exceeded size limit (${maxBytes} bytes)`);
-        }
-        return text;
-      }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let total = 0;
-      let out = "";
-      for (;;) {
-        if (controller.signal.aborted) throw new Error(`Timed out after ${timeoutMs}ms`);
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          total += value.byteLength;
-          if (total > maxBytes) {
-            await reader.cancel().catch(() => undefined);
-            throw new Error(`Response exceeded size limit (${maxBytes} bytes)`);
-          }
-          out += decoder.decode(value, { stream: true });
-        }
-      }
-      out += decoder.decode();
-      return out;
+      chunks.push(value);
     }
-    throw new Error("Too many redirects");
-  } catch (error) {
-    if (externalSignal?.aborted) throw new Error("aborted");
-    if (controller.signal.aborted) throw new Error(`Timed out after ${timeoutMs}ms`);
-    throw error;
-  } finally {
-    clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+    return new TextDecoder().decode(merged);
   }
+  const text = await res.text();
+  if (text.length > maxBytes) throw new Error(`${label} response too large`);
+  return text;
+}
+
+function firecrawlStatusMessage(label: string, status: number, payload: Record<string, unknown> | null): string {
+  const detail = typeof payload?.error === "string" ? `: ${stripHtml(payload.error).slice(0, 160)}` : "";
+  if (status === 401 || status === 403) return `${label} authentication failed (HTTP ${status})${detail} — check that FIRECRAWL_API_KEY is set and valid`;
+  if (status === 402) return `${label} insufficient Firecrawl credits (HTTP 402)${detail} — the monthly credit allowance may be exhausted`;
+  if (status === 429) return `${label} rate limited (HTTP 429)${detail} — try again shortly`;
+  if (status === 408) return `${label} timed out upstream (HTTP 408)${detail}`;
+  if (status >= 500) return `${label} upstream unavailable (HTTP ${status})${detail}`;
+  return `${label} request rejected (HTTP ${status})${detail}`;
+}
+
+// One Firecrawl API call: authenticated POST, capped body read,
+// caller-abort/timeout awareness, and status-based error mapping
+// (auth, credits, rate limits are reported distinctly).
+async function postFirecrawl(
+  path: string,
+  payload: Record<string, unknown>,
+  opts: { apiKey: string; fetchFn: FetchFn; timeoutMs: number; maxBytes: number; signal?: AbortSignal; label: string },
+): Promise<Record<string, unknown>> {
+  const { label } = opts;
+  if (opts.signal?.aborted) throw new Error(`${label} aborted`);
+  const tw = withTimeout(opts.signal, opts.timeoutMs);
+  let res: Response;
+  let text: string;
+  try {
+    res = await opts.fetchFn(`${FIRECRAWL_BASE_URL}${path}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: tw.signal,
+    });
+    text = await readBodyCapped(res, opts.maxBytes, label);
+  } catch (error) {
+    if (opts.signal?.aborted) throw new Error(`${label} aborted`);
+    if (tw.timedOut()) throw new Error(`${label} timed out after ${opts.timeoutMs}ms`);
+    throw new Error(`${label} network error: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    tw.cleanup();
+  }
+  let parsed: unknown = null;
+  try { parsed = JSON.parse(text); } catch { parsed = null; }
+  const obj = parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
+  if (res.status >= 400 || obj?.success === false) {
+    throw new Error(firecrawlStatusMessage(label, res.status, obj));
+  }
+  if (!obj) throw new Error(`${label} returned an unreadable response (HTTP ${res.status})`);
+  return obj;
+}
+
+export function parseFirecrawlSearchResults(payload: unknown, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
+  const limit = clampMaxResults(maxResults);
+  const root = (payload && typeof payload === "object") ? payload as Record<string, unknown> : {};
+  const data = root.data;
+  const web = (() => {
+    if (Array.isArray(data)) return data;
+    if (data && typeof data === "object" && Array.isArray((data as Record<string, unknown>).web)) return (data as Record<string, unknown>).web as unknown[];
+    return [] as unknown[];
+  })();
+  const results: WebSearchResult[] = [];
+  const seen = new Set<string>();
+  for (const item of web) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const url = sanitizeHttpUrl(typeof rec.url === "string" ? rec.url : "");
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const title = cleanExternalText(rec.title, 200) || url;
+    let snippet = cleanExternalText(rec.description, 320);
+    if (!snippet && typeof rec.markdown === "string") {
+      snippet = rec.markdown.replace(/\s+/g, " ").trim().slice(0, 320);
+    }
+    results.push({ title, url, snippet });
+    if (results.length >= limit) break;
+  }
+  return results;
 }
 
 export async function searchWeb(
   rawQuery: string,
-  options: { maxResults?: number; fetchFn?: FetchFn; timeoutMs?: number; maxBytes?: number; braveApiKey?: string; signal?: AbortSignal; overallDeadlineMs?: number; resolveHostIps?: (hostname: string) => Promise<string[]> } = {},
+  options: FirecrawlOptions = {},
 ): Promise<WebSearchOutcome> {
   const query = Array.from(rawQuery.trim().replace(/\s+/g, " ")).slice(0, MAX_QUERY_CHARS).join("").trim();
   if (!query) throw new Error("Search query is required");
   if (containsSecretLikeQuery(query)) {
     throw new Error("Refused: query appears to contain credentials or a secret and was not sent to external search providers");
   }
+  const apiKey = resolveApiKey(options);
   const maxResults = clampMaxResults(options.maxResults);
-  const maxBytes = clampMaxBytes(options.maxBytes);
-  const fetchFn: FetchFn = options.fetchFn || (globalThis.fetch as FetchFn);
-  const perAttemptTimeout = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 6_000;
-  const overallDeadlineMs = options.overallDeadlineMs && options.overallDeadlineMs > 0
-    ? Math.min(options.overallDeadlineMs, OVERALL_DEADLINE_MS)
-    : OVERALL_DEADLINE_MS;
-  // Optional: a free-tier Brave key in the server env (never required,
-  // never committed). Skipped entirely when unset. Injected fetchFn
-  // (tests) never reads the env, keeping tests deterministic.
-  const braveApiKey = options.braveApiKey ?? (options.fetchFn ? undefined : process.env.BRAVE_SEARCH_API_KEY);
-  // DNS-resolution SSRF check uses the real resolver only on the
-  // production fetch path; injected fetchFn tests stay offline
-  // unless they inject their own resolver.
-  const hostResolver = options.resolveHostIps ?? (options.fetchFn ? undefined : defaultResolveHostIps);
-  const errors: string[] = [];
-  let responded = 0;
-  const startedAt = Date.now();
-  const signal = options.signal;
-
-  interface Attempt {
-    source: WebSearchOutcome["source"];
-    label: string;
-    run: (timeoutMs: number) => Promise<WebSearchResult[]>;
-  }
-  const htmlAttempt = (label: string, url: string, parse: (html: string) => WebSearchResult[]): Attempt => ({
-    source: label === "DuckDuckGo Lite" ? "duckduckgo-lite" : label === "Bing" ? "bing" : label === "Yahoo" ? "yahoo" : "mojeek",
-    label,
-    run: async (timeoutMs) => {
-      const text = await fetchCappedText(fetchFn, url, timeoutMs, "text/html", maxBytes, undefined, undefined, signal, hostResolver);
-      assertNotBotChallenge(text);
-      return parse(text);
-    },
+  const payload = await postFirecrawl(SEARCH_PATH, {
+    query,
+    limit: maxResults,
+    sources: [{ type: "web" }],
+  }, {
+    apiKey,
+    fetchFn: options.fetchFn || (globalThis.fetch as FetchFn),
+    timeoutMs: options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS,
+    maxBytes: clampMaxBytes(options.maxBytes),
+    signal: options.signal,
+    label: "Web search",
   });
-  const jsonAttempt = (source: Attempt["source"], label: string, url: string, parse: (payload: unknown) => WebSearchResult[], userAgent: string, extraHeaders?: Record<string, string>): Attempt => ({
-    source,
-    label,
-    run: async (timeoutMs) => {
-      const text = await fetchCappedText(fetchFn, url, timeoutMs, "application/json", maxBytes, userAgent, extraHeaders, signal, hostResolver);
-      assertNotBotChallenge(text);
-      return parse(JSON.parse(text));
-    },
+  const results = parseFirecrawlSearchResults(payload, maxResults);
+  return { query, source: results.length ? "firecrawl" : "none", results };
+}
+
+// Scrape targets must be public web pages: Firecrawl fetches on our
+// behalf, so localhost/internal names, embedded credentials, and
+// private/reserved IP literals (including obfuscated IPv4 forms,
+// which the URL parser normalizes before this check) are refused
+// before any network call. Hostname DNS is Firecrawl-side; literal
+// rejections here stop the obvious SSRF-by-proxy cases.
+export function validateScrapeUrl(rawUrl: string): string | null {
+  const cleaned = sanitizeHttpUrl(rawUrl.trim());
+  if (!cleaned) return null;
+  let parsed: URL;
+  try { parsed = new URL(cleaned); } catch { return null; }
+  if (parsed.username || parsed.password) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host.includes("%")) return null;
+  if (
+    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
+    || host.endsWith(".internal") || host.endsWith(".home") || host.endsWith(".corp")
+    || host.endsWith(".lan") || host.endsWith(".intranet")
+  ) return null;
+  const bareHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (isIP(bareHost) && isPrivateOrReservedIp(bareHost)) return null;
+  return parsed.toString();
+}
+
+export async function scrapeWebpage(
+  rawUrl: string,
+  options: FirecrawlOptions = {},
+): Promise<WebScrapeOutcome> {
+  const url = validateScrapeUrl(rawUrl);
+  if (!url) {
+    throw new Error(`Invalid or unsafe URL for scraping (only public http(s) URLs without embedded credentials are allowed): ${String(rawUrl).slice(0, 200)}`);
+  }
+  const apiKey = resolveApiKey(options);
+  const payload = await postFirecrawl(SCRAPE_PATH, {
+    url,
+    formats: ["markdown"],
+    onlyMainContent: true,
+  }, {
+    apiKey,
+    fetchFn: options.fetchFn || (globalThis.fetch as FetchFn),
+    timeoutMs: options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_SCRAPE_TIMEOUT_MS,
+    maxBytes: clampMaxBytes(options.maxBytes),
+    signal: options.signal,
+    label: "Web scrape",
   });
-
-  const attempts: Attempt[] = [];
-  if (braveApiKey) {
-    attempts.push(jsonAttempt(
-      "brave",
-      "Brave Search",
-      `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`,
-      (payload) => parseBraveSearchJson(payload, maxResults),
-      APP_USER_AGENT,
-      { "X-Subscription-Token": braveApiKey },
-    ));
-  }
-  attempts.push(
-    htmlAttempt("DuckDuckGo Lite", `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`, (html) => parseDuckDuckGoLiteHtml(html, maxResults)),
-    jsonAttempt(
-      "duckduckgo-instant-answer",
-      "DuckDuckGo Instant Answer",
-      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
-      (payload) => parseInstantAnswer(payload, maxResults),
-      APP_USER_AGENT,
-    ),
-    htmlAttempt("Bing", `https://www.bing.com/search?q=${encodeURIComponent(query)}`, (html) => parseBingHtml(html, maxResults)),
-    htmlAttempt("Yahoo", `https://search.yahoo.com/search?p=${encodeURIComponent(query)}`, (html) => parseYahooHtml(html, maxResults)),
-    htmlAttempt("Mojeek", `https://www.mojeek.com/search?q=${encodeURIComponent(query)}`, (html) => parseMojeekHtml(html, maxResults)),
-  );
-  if (isWikipediaAppropriateQuery(query)) {
-    attempts.push(jsonAttempt(
-      "wikipedia",
-      "Wikipedia",
-      `https://en.wikipedia.org/w/api.php?${new URLSearchParams({
-        action: "query",
-        format: "json",
-        formatversion: "2",
-        generator: "search",
-        gsrsearch: query,
-        gsrlimit: String(maxResults),
-        prop: "extracts|info",
-        inprop: "url",
-        exintro: "1",
-        explaintext: "1",
-      }).toString()}`,
-      (payload) => parseWikipediaSearchJson(payload, maxResults),
-      APP_USER_AGENT,
-    ));
-  }
-
-  for (const attempt of attempts) {
-    if (signal?.aborted) throw new Error("Web search aborted");
-    const remaining = overallDeadlineMs - (Date.now() - startedAt);
-    if (remaining <= 0) break;
-    try {
-      const results = await attempt.run(Math.min(perAttemptTimeout, remaining));
-      responded += 1;
-      if (results.length) return { query, source: attempt.source, results };
-    } catch (error) {
-      if (signal?.aborted) throw new Error("Web search aborted");
-      errors.push(`${attempt.label} ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  if (!responded) throw new Error(`Web search is unavailable right now (${errors.join("; ")})`);
-  return { query, source: "none", results: [] };
+  const data = (payload.data && typeof payload.data === "object") ? payload.data as Record<string, unknown> : {};
+  const metadata = (data.metadata && typeof data.metadata === "object") ? data.metadata as Record<string, unknown> : {};
+  const markdown = typeof data.markdown === "string" ? data.markdown : "";
+  const sourceUrl = sanitizeHttpUrl(typeof metadata.sourceURL === "string" ? metadata.sourceURL : "") || sanitizeHttpUrl(typeof metadata.url === "string" ? metadata.url : "") || url;
+  return {
+    url: sourceUrl,
+    title: cleanExternalText(metadata.title, 200),
+    description: cleanExternalText(metadata.description, 320),
+    markdown: markdown.slice(0, MAX_SCRAPE_CHARS),
+    truncated: markdown.length > MAX_SCRAPE_CHARS,
+    statusCode: typeof metadata.statusCode === "number" ? metadata.statusCode : undefined,
+  };
 }

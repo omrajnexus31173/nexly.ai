@@ -69,7 +69,9 @@ function hasNamedEntityQuestion(prompt: string): boolean {
 
 export function isWebSearchRequest(prompt: string): boolean {
   const text = prompt.trim().toLowerCase().replace(/\s+/g, " ");
-  return SEARCH_SIGNAL.test(text) || hasNamedEntityQuestion(prompt) || /^who\s+(is|was|were)\b/.test(text);
+  // A URL in the prompt asks to read/fetch external content — that
+  // is tool work (web_scrape/web_search), never small talk.
+  return SEARCH_SIGNAL.test(text) || hasNamedEntityQuestion(prompt) || /^who\s+(is|was|were)\b/.test(text) || /https?:\/\//i.test(prompt);
 }
 
 export function classifyConversationalIntent(prompt: string): ConversationalIntent | null {
@@ -82,6 +84,7 @@ export function classifyConversationalIntent(prompt: string): ConversationalInte
   if (PROJECT_SIGNAL.test(text) || PROJECT_RELATIVE_SIGNAL.test(text)) return null;
   if (SEARCH_SIGNAL.test(text)) return null;
   if (hasNamedEntityQuestion(prompt)) return null;
+  if (/https?:\/\//i.test(prompt)) return null; // "read this URL" → tool flow (web_scrape)
 
   const short = words.length <= 8;
   if (FAREWELL.test(text) && short) return { category: "farewell" };
