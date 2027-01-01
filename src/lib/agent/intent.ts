@@ -38,7 +38,18 @@ const PRAISE_ONLY = /^(great|awesome|perfect|nice work|well done|good job|lovely
 const FOLLOWUP_START = /^(yes|yeah|yep|sure|ok|okay|alright|fine|go ahead|continue|do it|please do|and|then|now)\b/;
 const WELLBEING = /\bhow are you\b|\bhow('s| is) it going\b|\bhow do you feel\b|\bhow('s| is) your day\b/;
 const CAPABILITY = /\bwho are you\b|\bwhat are you\b|\bwhat can you do\b|\bwhat do you do\b|\byour name\b|\bhelp me understand what you\b/;
+// Requests to search the web / look things up (or about the latest
+// news) need the tool-enabled flow with web_search — never the
+// tool-less conversational branch.
+const SEARCH_SIGNAL =
+  /\b(search|look ?up|lookup|google|search the web|search online|on the web|on the internet|latest news|current news|news about|find out about)\b/;
+
 const QUESTION_FORM = /\?\s*$|^(what|why|how|when|where|who|which|can|could|do|does|is|are|will|would|tell me|give me|explain|describe)\b/;
+
+export function isWebSearchRequest(prompt: string): boolean {
+  const text = prompt.trim().toLowerCase().replace(/\s+/g, " ");
+  return SEARCH_SIGNAL.test(text);
+}
 
 export function classifyConversationalIntent(prompt: string): ConversationalIntent | null {
   const text = prompt.trim().toLowerCase().replace(/\s+/g, " ");
@@ -48,6 +59,7 @@ export function classifyConversationalIntent(prompt: string): ConversationalInte
   // when they open with a greeting ("Hi, please build a full app...").
   if (words.length > 20 || text.length > 200) return null;
   if (PROJECT_SIGNAL.test(text) || PROJECT_RELATIVE_SIGNAL.test(text)) return null;
+  if (SEARCH_SIGNAL.test(text)) return null;
 
   const short = words.length <= 8;
   if (FAREWELL.test(text) && short) return { category: "farewell" };
