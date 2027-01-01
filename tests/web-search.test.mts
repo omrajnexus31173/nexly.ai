@@ -493,6 +493,46 @@ describe("adversarial audit: redirects, SSRF, CAPTCHA-200, cancellation, deadlin
   });
 });
 
+describe("sign-off: DNS resolution SSRF check + pre-aborted signal", () => {
+  it("isPrivateOrReservedIp classifies ranges correctly (incl. public CDN v6 and v4-mapped)", () => {
+    for (const ip of ["169.254.169.254", "10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.1.1", "127.0.0.1", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "::", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "::ffff:10.0.0.1", "not-an-ip"]) {
+      assert.equal(webSearch.isPrivateOrReservedIp(ip), true, ip);
+    }
+    for (const ip of ["8.8.8.8", "172.32.0.1", "100.128.0.1", "52.250.42.157", "93.184.216.34", "2600:1409:9800:ac::172e:e4a5"]) {
+      assert.equal(webSearch.isPrivateOrReservedIp(ip), false, ip);
+    }
+  });
+
+  it("a provider host resolving to a private IP is never fetched; chain falls through", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      resolveHostIps: async (host) => host.includes("lite.duckduckgo.com") ? ["169.254.169.254"] : ["93.184.216.34"],
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("api.duckduckgo.com")) return jsonRes({ Heading: "India", AbstractURL: "https://example.org/wiki", AbstractText: "India abstract text." });
+        if (url.includes("lite.duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!fetched.some((u) => u.includes("lite.duckduckgo.com")), "Lite host never requested when it resolves private");
+  });
+
+  it("pre-aborted signal: no provider request is made at all", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let calls = 0;
+    await assert.rejects(
+      webSearch.searchWeb("anything", {
+        signal: controller.signal,
+        fetchFn: async () => { calls += 1; return new Response(LITE_FIXTURE, { status: 200 }); },
+      }),
+      /aborted/,
+    );
+    assert.equal(calls, 0);
+  });
+});
+
 describe("web_search tool executor (independent of DB/project files)", () => {
   it("returns results with the untrusted-content note; empty query fails honestly", async () => {
     requests.length = 0;
@@ -693,6 +733,27 @@ describe("engine web search handling (mocked fetch)", { skip: dbOk ? false : "lo
       assert.match(result.message, /could not be verified: https:\/\/example\.org\/fake-not-in-results/);
       const note = result.message.split("could not be verified:")[1] || "";
       assert.ok(!note.includes("omrajsinh-ravalji"), "only the fabricated URL is listed as unverified");
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("invoked-but-empty search: fabricated URLs are still flagged (zero verified URLs)", async () => {
+    const fx = await freshProject("search-empty-fake");
+    requests.length = 0;
+    let providerCalls = 0;
+    scenario = (req) => {
+      if (req.url.includes("api.duckduckgo.com") || req.url.includes("wikipedia.org")) return jsonRes({});
+      if (req.url.includes("duckduckgo.com") || req.url.includes("bing.com") || req.url.includes("yahoo.com") || req.url.includes("mojeek.com")) {
+        return new Response("<html><body>nothing here</body></html>", { status: 200 });
+      }
+      providerCalls += 1;
+      return providerCalls === 1
+        ? providerToolCall(req, "web_search", { query: "OMRAJSINH RAVALJI" })
+        : providerText(req, "I found this: https://example.org/definitely-fake");
+    };
+    try {
+      const { result, events } = await runChat(fx, "search about OMRAJSINH RAVALJI");
+      assert.ok(events.some((e) => e.type === "tool" && e.message.includes("web_search")), "web_search was invoked");
+      assert.match(result.message, /could not be verified: https:\/\/example\.org\/definitely-fake/, "fabricated URL flagged even though search returned nothing");
     } finally { await cleanup(fx.userId); }
   });
 });
