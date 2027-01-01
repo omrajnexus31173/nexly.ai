@@ -259,6 +259,7 @@ describe("engine conversational handling (mocked fetch)", { skip: dbOk ? false :
       assert.ok(requests.every((r) => !requestHasTools(r)), "no tools offered for a casual statement");
       assert.ok(!events.some((e) => e.type === "tool"), "no read_file/inspection tool call");
       assert.ok(!JSON.stringify(requests[0].body).includes("Current file list"), "no inspection-task framing");
+      assert.ok(JSON.stringify(requests[0].body).includes("Do not turn casual conversation into a project task"), "anti-task-creation instruction present");
     } finally { await cleanup(fx.userId); }
   });
 

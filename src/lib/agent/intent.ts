@@ -81,6 +81,6 @@ export function conversationalLocalResponse(category: ConversationalCategory): s
     case "capability":
       return "I'm NEXLY, an AI assistant — I can chat and answer questions, and I can also help build and edit web apps right here in this workspace. What would you like to do?";
     case "casual":
-      return "Good question! Happy to answer it here. And if there's something you'd like to build or change in this project, just tell me and I'll jump in.";
+      return "Good question! Happy to answer it here — what else is on your mind?";
   }
 }
