@@ -102,7 +102,14 @@ describe("conversational intent classifier", () => {
     ["How is it going?", "wellbeing"],
     ["Who are you?", "capability"],
     ["What can you do?", "capability"],
-    ["What is the capital of France?", "casual"],
+    ["What is the capital of France?", null],
+    ["Who is OMRAJSINH RAVALJI?", null],
+    ["who is omrajsinh ravalji?", null],
+    ["Who is Mahatma Gandhi?", null],
+    ["What is the Eiffel Tower?", null],
+    ["Tell me about OMRAJSINH RAVALJI", null],
+    ["What is CSS?", null],
+    ["Who is your favourite singer?", null],
     ["Tell me a joke", "casual"],
     ["Explain recursion to me", "casual"],
     ["today there is a special day", "casual"],
@@ -187,11 +194,9 @@ describe("engine conversational handling (mocked fetch)", { skip: dbOk ? false :
       assert.equal(thanks.result.message, "You're welcome!");
       assert.ok(requests.every((r) => !requestHasTools(r)));
 
-      requests.length = 0;
-      scenario = (req) => providerText(req, "The capital of France is Paris.");
-      const geo = await runChat(fx, "chat", "What is the capital of France?");
-      assert.equal(geo.result.message, "The capital of France is Paris.");
-      assert.ok(requests.every((r) => !requestHasTools(r)));
+      // "What is the capital of France?" is a named-entity question
+      // and now takes the tool flow (web_search available) — covered
+      // in tests/web-search.test.mts; it is no longer a casual-chat case.
     } finally { await cleanup(fx.userId); }
   });
 

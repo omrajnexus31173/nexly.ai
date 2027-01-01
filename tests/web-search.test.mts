@@ -795,7 +795,13 @@ describe("search intent routing", () => {
     // Regressions: ordinary conversation stays conversational.
     ["today there is a special day", "casual"],
     ["tell me how can i eat apple", "casual"],
-    ["What is the capital of France?", "casual"],
+    ["What is the capital of France?", null],
+    ["Who is OMRAJSINH RAVALJI?", null],
+    ["who is omrajsinh ravalji?", null],
+    ["Who is Mahatma Gandhi?", null],
+    ["What is the Eiffel Tower?", null],
+    ["Tell me about OMRAJSINH RAVALJI", null],
+    ["Who are you?", "capability"],
   ];
   for (const [prompt, expected] of cases) {
     it(`classifies ${JSON.stringify(prompt)} -> ${expected ?? "normal (tool) flow"}`, () => {
@@ -808,6 +814,9 @@ describe("search intent routing", () => {
     assert.equal(intent.isWebSearchRequest("search about OMRAJSINH RAVALJI"), true);
     assert.equal(intent.isWebSearchRequest("today there is a special day"), false);
     assert.equal(intent.isWebSearchRequest("tell me how can i eat apple"), false);
+    assert.equal(intent.isWebSearchRequest("Who is OMRAJSINH RAVALJI?"), true);
+    assert.equal(intent.isWebSearchRequest("who is omrajsinh ravalji?"), true);
+    assert.equal(intent.isWebSearchRequest("Who are you?"), false);
   });
 });
 
@@ -977,6 +986,33 @@ describe("engine web search handling (mocked fetch)", { skip: dbOk ? false : "lo
       const { result, events } = await runChat(fx, "search about OMRAJSINH RAVALJI");
       assert.ok(events.some((e) => e.type === "tool" && e.message.includes("web_search")), "web_search was invoked");
       assert.match(result.message, /could not be verified: https:\/\/example\.org\/definitely-fake/, "fabricated URL flagged even though search returned nothing");
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("named-entity question in CHAT uses web_search instead of memory (production hallucination regression)", async () => {
+    const fx = await freshProject("entity-who");
+    requests.length = 0;
+    let providerCalls = 0;
+    let ddgCalls = 0;
+    scenario = (req) => {
+      if (req.url.includes("duckduckgo.com")) { ddgCalls += 1; return new Response(LITE_FIXTURE, { status: 200, headers: { "Content-Type": "text/html" } }); }
+      providerCalls += 1;
+      return providerCalls === 1
+        ? providerToolCall(req, "web_search", { query: "OMRAJSINH RAVALJI" })
+        : providerText(req, "Omrajsinh Ravalji is a developer from Vadodara, Gujarat. Source: https://example.org/omrajsinh-ravalji");
+    };
+    try {
+      const { result, events } = await runChat(fx, "Who is OMRAJSINH RAVALJI?");
+      const providerRequests = requests.filter((r) => r.url.includes("mock-"));
+      assert.ok(requestHasTools(providerRequests[0]), "tools offered for a named-entity question (not trapped in conversational branch)");
+      const firstFlat = JSON.stringify(providerRequests[0].body);
+      assert.ok(firstFlat.includes("verify with web_search before answering instead of relying on memory"), "entity-verification instruction present");
+      assert.ok(events.some((e) => e.type === "tool" && e.message.includes("web_search") && e.message.includes("ok")), "web_search executed");
+      assert.equal(ddgCalls, 1, "search backend called exactly once");
+      assert.match(result.message, /Vadodara/, "answer comes from search results, not memory");
+      assert.match(result.message, /example\.org\/omrajsinh-ravalji/, "answer cites the real result URL");
+      assert.ok(!result.message.includes("could not be verified"), "genuine citation not flagged");
+      assert.ok(!/politician|MLA|Bharatiya/i.test(result.message), "no hallucinated biography");
     } finally { await cleanup(fx.userId); }
   });
 });
