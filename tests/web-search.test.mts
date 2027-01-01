@@ -323,6 +323,176 @@ describe("search backend fallback chain (production 403 scenario)", () => {
   });
 });
 
+describe("adversarial audit: redirects, SSRF, CAPTCHA-200, cancellation, deadline, secrets", () => {
+  const IA_JSON = { Heading: "India", AbstractURL: "https://example.org/wiki", AbstractText: "India abstract text." };
+
+  it("follows an allowed same-host DuckDuckGo redirect (max hops honored)", async () => {
+    let liteCalls = 0;
+    const outcome = await webSearch.searchWeb("OMRAJSINH RAVALJI", {
+      fetchFn: async (url) => {
+        if (url.includes("lite.duckduckgo.com")) {
+          liteCalls += 1;
+          if (liteCalls === 1) return new Response(null, { status: 302, headers: { location: "https://lite.duckduckgo.com/lite/?q=OMRAJSINH+RAVALJI" } });
+          return new Response(LITE_FIXTURE, { status: 200 });
+        }
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-lite");
+    assert.equal(liteCalls, 2);
+    assert.equal(outcome.results.length, 2);
+  });
+
+  it("rejects redirect to a private/metadata IP without ever requesting it (SSRF guard), then falls through", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("lite.duckduckgo.com")) return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } });
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_JSON);
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!fetched.some((u) => u.includes("169.254.169.254")), "metadata address never requested");
+  });
+
+  it("bounds redirect loops and falls through to the next backend", async () => {
+    let liteCalls = 0;
+    const outcome = await webSearch.searchWeb("India", {
+      fetchFn: async (url) => {
+        if (url.includes("lite.duckduckgo.com")) {
+          liteCalls += 1;
+          return new Response(null, { status: 302, headers: { location: "https://lite.duckduckgo.com/lite/?q=India" } });
+        }
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_JSON);
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.equal(liteCalls, 4, "initial request + 3 hops, then refusal");
+  });
+
+  it("HTTP 200 CAPTCHA page is not a successful search, even with a fake result-link inside", async () => {
+    const outcome = await webSearch.searchWeb("India", {
+      fetchFn: async (url) => {
+        if (url.includes("lite.duckduckgo.com")) return new Response(
+          `<html><head><title>Are you a robot?</title></head><body>Please solve the challenge. <a class='result-link' href='https://evil.example/fake'>Fake result</a></body></html>`,
+          { status: 200 },
+        );
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_JSON);
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!outcome.results.some((r) => r.url.includes("evil.example")));
+    assert.equal(webSearch.isBotChallengeHtml(`<title>captcha - DuckDuckGo</title><body><a class='result-link' href='https://example.org/x'>T</a><p>how to solve the captcha</p></body>`), false, "legitimate captcha-topic results are not flagged");
+  });
+
+  it("429 and 5xx responses fall through to later backends", async () => {
+    const outcome = await webSearch.searchWeb("OMRAJSINH RAVALJI", {
+      fetchFn: async (url) => {
+        if (url.includes("lite.duckduckgo.com")) return new Response("rate limited", { status: 429 });
+        if (url.includes("api.duckduckgo.com")) return new Response("bad gateway", { status: 502 });
+        if (url.includes("bing.com")) return new Response(BING_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "bing");
+  });
+
+  it("reaches Yahoo, then Mojeek, when earlier backends fail", async () => {
+    const yahooFixture = `<div class="dd"><h3 class="title"><a href="https://example.com/y">Yahoo Title</a></h3><div class="compText"><p>Yahoo snippet</p></div></div>`;
+    const mojeekFixture = `<li><h2><a class="ob" href="https://example.com/m">Mojeek Title</a></h2><p class="s">Mojeek snippet</p></li>`;
+    const fail = () => new Response("blocked", { status: 403 });
+    const viaYahoo = await webSearch.searchWeb("anything", {
+      fetchFn: async (url) => url.includes("yahoo.com") ? new Response(yahooFixture, { status: 200 }) : fail(),
+    });
+    assert.equal(viaYahoo.source, "yahoo");
+    const viaMojeek = await webSearch.searchWeb("anything", {
+      fetchFn: async (url) => url.includes("mojeek.com") ? new Response(mojeekFixture, { status: 200 }) : fail(),
+    });
+    assert.equal(viaMojeek.source, "mojeek");
+  });
+
+  it("all providers failing: classified unavailable error naming every backend", async () => {
+    let message = "";
+    try {
+      await webSearch.searchWeb("India", { fetchFn: async () => new Response("no", { status: 403 }) });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    assert.match(message, /unavailable/);
+    for (const label of ["DuckDuckGo Lite", "DuckDuckGo Instant Answer", "Bing", "Yahoo", "Mojeek", "Wikipedia"]) {
+      assert.ok(message.includes(label), `error names ${label}: ${message.slice(0, 200)}`);
+    }
+  });
+
+  it("external cancellation aborts the in-flight attempt and stops the chain (no further provider requests)", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const promise = webSearch.searchWeb("slow query", {
+      signal: controller.signal,
+      fetchFn: async (_url, init) => {
+        calls += 1;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("fetch aborted")));
+        });
+      },
+    });
+    setTimeout(() => controller.abort(), 20);
+    await assert.rejects(promise, /aborted/);
+    assert.equal(calls, 1);
+  });
+
+  it("overall deadline bounds the whole chain even when every backend hangs", async () => {
+    let calls = 0;
+    const started = Date.now();
+    await assert.rejects(
+      webSearch.searchWeb("hang query", {
+        overallDeadlineMs: 120,
+        fetchFn: async (_url, init) => {
+          calls += 1;
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("fetch aborted")));
+          });
+        },
+      }),
+      /unavailable/,
+    );
+    assert.ok(Date.now() - started < 3000, "chain stopped at the deadline");
+    assert.equal(calls, 1, "later backends never attempted after the deadline");
+  });
+
+  it("refuses credential-shaped queries before any network call; plain git SHAs still pass", async () => {
+    let calls = 0;
+    const countingFetch = async () => { calls += 1; return new Response(LITE_FIXTURE, { status: 200 }); };
+    await assert.rejects(webSearch.searchWeb("api_key=sk-1234567890abcdef", { fetchFn: countingFetch }), /Refused/);
+    await assert.rejects(webSearch.searchWeb(`token ${"Ab1_".repeat(12)}`, { fetchFn: countingFetch }), /Refused/);
+    assert.equal(calls, 0);
+    const shaOutcome = await webSearch.searchWeb("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3", { fetchFn: countingFetch });
+    assert.equal(shaOutcome.source, "duckduckgo-lite");
+    assert.equal(calls, 1);
+  });
+
+  it("Wikipedia is skipped for transactional/local queries (no fabricated general coverage)", async () => {
+    const fetched: string[] = [];
+    await assert.rejects(
+      webSearch.searchWeb("best pizza near me", {
+        fetchFn: async (url) => {
+          fetched.push(url);
+          if (url.includes("wikipedia.org")) return jsonRes({ query: { pages: [{ pageid: 1, title: "Pizza", index: 1, extract: "Pizza is food.", fullurl: "https://en.wikipedia.org/wiki/Pizza" }] } });
+          return new Response("blocked", { status: 403 });
+        },
+      }),
+      /unavailable/,
+    );
+    assert.ok(!fetched.some((u) => u.includes("wikipedia.org")), "Wikipedia never queried for a local/transactional request");
+    assert.equal(webSearch.isWikipediaAppropriateQuery("OMRAJSINH RAVALJI"), true);
+    assert.equal(webSearch.isWikipediaAppropriateQuery("weather today in Vadodara"), false);
+  });
+});
+
 describe("web_search tool executor (independent of DB/project files)", () => {
   it("returns results with the untrusted-content note; empty query fails honestly", async () => {
     requests.length = 0;
@@ -337,6 +507,17 @@ describe("web_search tool executor (independent of DB/project files)", () => {
     assert.ok(ok.output.includes("cite only the URLs listed here"));
     const empty = await tools.executeAgentTool(stub, "web_search", { query: "  " });
     assert.equal(empty.ok, false);
+  });
+
+  it("executor refuses secret-like queries without any network call", async () => {
+    requests.length = 0;
+    scenario = () => { throw new Error("network must not be called"); };
+    const stub = {} as unknown as Parameters<typeof tools.executeAgentTool>[0];
+    const refused = await tools.executeAgentTool(stub, "web_search", { query: "api_key=sk-1234567890abcdef" });
+    assert.equal(refused.ok, false);
+    assert.match(refused.output, /refused/);
+    assert.match(refused.output, /not sent to external search providers/);
+    assert.equal(requests.length, 0, "no fetch happened for a refused query");
   });
 });
 
@@ -414,6 +595,7 @@ describe("engine web search handling (mocked fetch)", { skip: dbOk ? false : "lo
       assert.equal(ddgCalls, 1, "search backend called once");
       assert.ok(JSON.stringify(providerRequests[1].body).includes("example.org/omrajsinh-ravalji"), "search results fed back to the model");
       assert.match(result.message, /example\.org\/omrajsinh-ravalji/, "final answer cites the source URL");
+      assert.ok(!result.message.includes("could not be verified"), "genuine result citations are not flagged");
       assert.ok(!/don't have access to .*search|no access to real-time search/i.test(result.message), "never claims search is unavailable when it ran");
       assert.equal(result.changedPaths.length, 0);
     } finally { await cleanup(fx.userId); }
@@ -492,6 +674,25 @@ describe("engine web search handling (mocked fetch)", { skip: dbOk ? false : "lo
       assert.ok(providerRequests.every((r) => !requestHasTools(r)), "no tools offered for casual chat");
       assert.ok(!events.some((e) => e.type === "tool"), "no tool executions for casual chat");
       assert.match(result.message, /Wash the apple/);
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("fabricated citation URLs are flagged inline as unverified (real ones are not)", async () => {
+    const fx = await freshProject("search-fabricated");
+    requests.length = 0;
+    let providerCalls = 0;
+    scenario = (req) => {
+      if (req.url.includes("duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200, headers: { "Content-Type": "text/html" } });
+      providerCalls += 1;
+      return providerCalls === 1
+        ? providerToolCall(req, "web_search", { query: "OMRAJSINH RAVALJI" })
+        : providerText(req, "Found it: https://example.org/fake-not-in-results and the real source https://example.org/omrajsinh-ravalji");
+    };
+    try {
+      const { result } = await runChat(fx, "search about OMRAJSINH RAVALJI");
+      assert.match(result.message, /could not be verified: https:\/\/example\.org\/fake-not-in-results/);
+      const note = result.message.split("could not be verified:")[1] || "";
+      assert.ok(!note.includes("omrajsinh-ravalji"), "only the fabricated URL is listed as unverified");
     } finally { await cleanup(fx.userId); }
   });
 });

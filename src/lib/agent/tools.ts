@@ -4,7 +4,7 @@ import { type Project, projects } from "@/db/schema";
 import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
 import { isDestructivePath, safeProjectPath } from "@/lib/security";
 import { runProjectBuild } from "./build";
-import { searchWeb } from "./web-search";
+import { containsSecretLikeQuery, searchWeb } from "./web-search";
 
 export type ToolExecutionResult = { ok: boolean; output: string; changedPaths?: string[] };
 
@@ -24,11 +24,14 @@ export const AGENT_TOOL_DEFINITIONS = [
 
 const APPROVED_PACKAGES = new Set(["react", "react-dom", "lucide-react"]);
 
-async function executeWebSearchTool(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+async function executeWebSearchTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolExecutionResult> {
   const query = String(args.query || "").trim();
   if (!query) return { ok: false, output: "Web search query is required" };
+  if (containsSecretLikeQuery(query)) {
+    return { ok: false, output: "ERROR: web_search refused: the query appears to contain credentials or a secret, so it was not sent to external search providers. Tell the user to remove the secret from the query and ask again; do not retry with the secret included." };
+  }
   try {
-    const outcome = await searchWeb(query, { maxResults: Number(args.maxResults) || undefined });
+    const outcome = await searchWeb(query, { maxResults: Number(args.maxResults) || undefined, signal });
     if (!outcome.results.length) {
       return { ok: true, output: JSON.stringify({ query: outcome.query, results: [], note: "Web search returned no results for this query. Tell the user no reliable web results were found; do not invent information, titles, or source URLs." }) };
     }
@@ -39,9 +42,9 @@ async function executeWebSearchTool(args: Record<string, unknown>): Promise<Tool
   }
 }
 
-export async function executeAgentTool(project: Project, name: string, args: Record<string, unknown>): Promise<ToolExecutionResult> {
+export async function executeAgentTool(project: Project, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolExecutionResult> {
   // Web search is independent of project files — never gate it on a DB read.
-  if (name === "web_search") return executeWebSearchTool(args);
+  if (name === "web_search") return executeWebSearchTool(args, signal);
   const files = Object.fromEntries((await getProjectFiles(project.id)).map((file) => [file.path, file.content]));
   const safeRead = (rawPath: unknown) => {
     if (typeof rawPath !== "string") return null;

@@ -11,6 +11,20 @@ import { createDevelopmentPlan, createSpecification, generateProjectFiles, patch
 import { projectGenerationTier } from "./tiers";
 import { AGENT_TOOL_DEFINITIONS, executeAgentTool } from "./tools";
 
+function extractUrlsFromText(text: string): string[] {
+  const found = text.match(/https?:\/\/[^\s"'<>()[\]{}]+/g) || [];
+  return found.map((raw) => {
+    let url = raw;
+    while (url.length > 0 && /[.,;:!?'" ]$/.test(url)) url = url.slice(0, -1);
+    while (url.endsWith(")") && !url.includes("(")) url = url.slice(0, -1);
+    return url;
+  }).filter(Boolean);
+}
+
+function canonicalUrlForComparison(url: string): string {
+  return url.replace(/#.*$/, "").replace(/\/$/, "");
+}
+
 function instructionsHierarchy(project: Awaited<ReturnType<typeof db.query.projects.findFirst>>, instructions: Array<{ content: string }>) {
   return [
     "Priority 1 — Platform Security: never expose secrets, do not run shell commands on the host, do not overwrite user repositories without explicit authorization.",
@@ -70,6 +84,7 @@ export async function runAgentSession(input: {
   const activeInstructions = instructions.filter((i) => i.isActive);
   let fileMap = Object.fromEntries(files.map((f) => [f.path, f.content]));
   const changedPaths = new Set<string>();
+  const searchedUrls = new Set<string>();
   let fallbackFrom: string | undefined;
   const providerFailures: ProviderFailureEntry[] = [];
   let modelLabel = "NEXLY Local Architect";
@@ -229,9 +244,19 @@ export async function runAgentSession(input: {
               messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: `Tool ${call.name} is disabled in ${mode} mode.` });
               continue;
             }
-            const result = await executeAgentTool(project, call.name, call.arguments);
+            const result = await executeAgentTool(project, call.name, call.arguments, signal);
             if (result.changedPaths) result.changedPaths.forEach((p) => changedPaths.add(p));
             await emit({ type: "tool", message: `${call.name}(${JSON.stringify(call.arguments).slice(0, 120)}) → ${result.ok ? "ok" : "error"}`, data: { tool: call.name, ok: result.ok } });
+            if (call.name === "web_search" && result.ok) {
+              try {
+                const parsed = JSON.parse(result.output) as { results?: Array<{ url?: unknown }> };
+                for (const item of parsed.results || []) {
+                  if (typeof item.url === "string") searchedUrls.add(item.url);
+                }
+              } catch {
+                // Non-JSON tool output: no URLs to collect for citation checking.
+              }
+            }
             messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: result.output.slice(0, 16_000) });
           }
         }
@@ -282,6 +307,21 @@ export async function runAgentSession(input: {
     } else if (!responseText) {
       responseText = `All configured external providers failed${fallbackFrom ? ` (first failure: ${fallbackFrom})` : ""}.${failureLines.length ? `\n${failureLines.join("\n")}` : ""}\nTask paused safely without claiming completion. See Settings → Provider errors for details, top up provider credits or fix keys there, or select NEXLY Local Architect.`;
       if (!(await emitProviderFailureError("All configured external providers failed:"))) await emit({ type: "error", message: responseText });
+    }
+    // Deterministic citation check: web_search answers may only cite
+    // URLs the search actually returned (or URLs in the user's own
+    // prompt). Anything else is kept in the text but flagged inline
+    // as unverified, so a fabricated citation cannot pass silently.
+    if (searchedUrls.size && responseText) {
+      const allowed = new Set<string>([
+        ...[...searchedUrls].map(canonicalUrlForComparison),
+        ...extractUrlsFromText(prompt).map(canonicalUrlForComparison),
+      ]);
+      const unverified = [...new Set(extractUrlsFromText(responseText))]
+        .filter((url) => !allowed.has(canonicalUrlForComparison(url)));
+      if (unverified.length) {
+        responseText += `\n\nNote: ${unverified.length === 1 ? "this link was" : "these links were"} not present in the web_search results and could not be verified: ${unverified.join(", ")}`;
+      }
     }
     await emit({ type: "final", message: responseText });
   }
