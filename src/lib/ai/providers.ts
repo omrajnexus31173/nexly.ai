@@ -494,7 +494,7 @@ async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, mess
     signal: fetchSignal(externalSignal),
   });
   if (!response.ok) throw new Error(`${model.provider.toUpperCase()} HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
-  if (onDelta && response.headers.get("content-type")?.includes("text/event-stream")) {
+  if (response.headers.get("content-type")?.includes("text/event-stream")) {
     const reader = response.body?.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -515,7 +515,7 @@ async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, mess
           const parsed = JSON.parse(payload);
           if (parsed.usage) usage = parsed.usage;
           const delta = parsed.choices?.[0]?.delta;
-          if (delta?.content) { content += delta.content; await onDelta(delta.content); }
+          if (delta?.content) { content += delta.content; if (onDelta) await onDelta(delta.content); }
           for (const call of delta?.tool_calls || []) {
             const current = toolCalls.get(call.index) || { id: call.id || `call_${call.index}`, name: "", arguments: "" };
             current.id = call.id || current.id;
@@ -562,7 +562,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
     signal: fetchSignal(externalSignal),
   });
   if (!response.ok) throw new Error(`Anthropic HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
-  if (onDelta && response.headers.get("content-type")?.includes("text/event-stream")) {
+  if (response.headers.get("content-type")?.includes("text/event-stream")) {
     const reader = response.body?.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -584,7 +584,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
           if (event.type === "message_delta") outputTokens = event.usage?.output_tokens || 0;
           if (event.type === "content_block_start" && event.content_block?.type === "tool_use") calls.set(event.index, { id: event.content_block.id, name: event.content_block.name, json: "" });
           if (event.type === "content_block_delta") {
-            if (event.delta?.type === "text_delta") { content += event.delta.text; await onDelta(event.delta.text); }
+            if (event.delta?.type === "text_delta") { content += event.delta.text; if (onDelta) await onDelta(event.delta.text); }
             if (event.delta?.type === "input_json_delta" && calls.has(event.index)) calls.get(event.index)!.json += event.delta.partial_json || "";
           }
         } catch { /* partial chunk */ }
@@ -624,7 +624,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
     signal: fetchSignal(externalSignal),
   });
   if (!response.ok) throw new Error(`Gemini HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
-  if (onDelta && response.headers.get("content-type")?.includes("text/event-stream") && response.body) {
+  if (response.headers.get("content-type")?.includes("text/event-stream") && response.body) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -645,7 +645,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
           const chunk = JSON.parse(line.slice(5).trim());
           if (chunk.usageMetadata) { inputTokens = chunk.usageMetadata.promptTokenCount || inputTokens; outputTokens = chunk.usageMetadata.candidatesTokenCount || outputTokens; }
           for (const part of chunk.candidates?.[0]?.content?.parts || []) {
-            if (part.text) { streamedText += part.text; await onDelta(part.text); }
+            if (part.text) { streamedText += part.text; if (onDelta) await onDelta(part.text); }
             if (part.functionCall) {
               const key = `${part.functionCall.name}:${JSON.stringify(part.functionCall.args || {})}`;
               if (!seenCalls.has(key)) { seenCalls.add(key); calls.push({ name: part.functionCall.name, args: part.functionCall.args || {}, thoughtSignature: part.thoughtSignature }); }

@@ -142,6 +142,34 @@ describe("atomic budget reservation", { skip: !dbOk && "requires local Postgres 
     assert.ok(again.id, "budget must be free again after the aborted call released its reservation");
   });
 
+  it("SSE body is parsed even when the call did not request streaming (no onDelta)", async () => {
+    const userId = await makeUser(100);
+    process.env.OPENAI_API_KEY = "test-key";
+    process.env.NEXLY_OPENAI_BASE_URL = "https://mock-openai.invalid/v1";
+    const realFetch = globalThis.fetch;
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"Hello "}}]}',
+      'data: {"choices":[{"delta":{"content":"world"}}]}',
+      'data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}',
+      "data: [DONE]",
+      "",
+      "",
+    ].join("\n");
+    globalThis.fetch = (async () => new Response(sse, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    })) as typeof fetch;
+    try {
+      const result = await providers.invokeModel(userId, null, model, [{ role: "user", content: "hi" }], []);
+      assert.equal(result.text, "Hello world");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    const summary = await providers.getMonthlyUsageSummary(userId);
+    assert.equal(summary.requestCount, 1);
+    assert.equal(summary.usedCents, 1);
+  });
+
   it("unbudgeted account gets the clear paid-blocked error, not a reservation", async () => {
     const userId = await makeUser(0);
     await assert.rejects(
