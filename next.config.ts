@@ -34,6 +34,17 @@ const nextConfig: NextConfig = {
     "/api/preview/[id]": ["node_modules/react/**", "node_modules/react-dom/**", "node_modules/scheduler/**", "node_modules/lucide-react/dist/**"],
     "/api/preview/**": ["node_modules/react/**", "node_modules/react-dom/**", "node_modules/scheduler/**", "node_modules/lucide-react/dist/**"],
   },
+  async headers() {
+    return [{
+      source: "/(.*)",
+      headers: [
+        { key: "X-Content-Type-Options", value: "nosniff" },
+        { key: "X-Frame-Options", value: "SAMEORIGIN" },
+        { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+        { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+      ],
+    }];
+  },
   // Allow the dev server to be opened through proxied preview hosts
   // (e.g. Arena sandbox previews) without weakening production origins.
   allowedDevOrigins: ["*.e2b.app", "*.vercel.app"],

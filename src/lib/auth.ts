@@ -1,4 +1,4 @@
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { and, eq, gt } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import { db } from "@/db";
@@ -24,12 +24,16 @@ export async function createSession(userId: string): Promise<string> {
     expiresAt: new Date(Date.now() + SESSION_DAYS * 86_400_000),
   });
   const cookieStore = await cookies();
+  const forwardedProto = (await headers()).get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
   cookieStore.set(SESSION_COOKIE, raw, {
     httpOnly: true,
     sameSite: "lax",
     path: "/",
     maxAge: SESSION_DAYS * 86400,
-    secure: process.env.NEXT_PUBLIC_APP_URL?.startsWith("https://") ?? false,
+    // Secure whenever the deployment is behind TLS (edge proxies send
+    // x-forwarded-proto) or the public URL is https; plain http dev stays
+    // cookieless-broken-free on localhost.
+    secure: forwardedProto === "https" || (process.env.NEXT_PUBLIC_APP_URL?.startsWith("https://") ?? false),
   });
   return raw;
 }

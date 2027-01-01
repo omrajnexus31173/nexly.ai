@@ -158,7 +158,8 @@ export async function runAgentSession(input: {
       lastCandidateId = candidate.id;
       await emit({ type: "model", message: `Selected ${candidate.label}${fallbackFrom ? ` (fallback from ${fallbackFrom})` : ""}` });
       try {
-        const providerResponse = await invokeModel(userId, projectId, candidate, converseMessages, []);
+        if (signal?.aborted) break;
+        const providerResponse = await invokeModel(userId, projectId, candidate, converseMessages, [], undefined, signal);
         if (providerResponse.text.trim()) { responseText = providerResponse.text; break; }
       } catch (error) {
         const kind = (error as { providerErrorKind?: ProviderErrorKind })?.providerErrorKind || "unknown";
@@ -167,6 +168,7 @@ export async function runAgentSession(input: {
         await emit({ type: "fallback", message: `${candidate.label} failed (${PROVIDER_ERROR_KIND_LABELS[kind]}). Switching to next eligible model.` });
       }
     }
+    if (signal?.aborted) throw new DOMException("Generation stopped by user", "AbortError");
     if (!responseText) {
       responseText = conversationalLocalResponse(conversationalIntent.category);
       modelLabel = `NEXLY Local Architect (conversational fallback from ${fallbackFrom || "external provider"})`;
@@ -252,7 +254,8 @@ export async function runAgentSession(input: {
       await emit({ type: "model", message: `Selected ${candidate.label}${fallbackFrom ? ` (fallback from ${fallbackFrom})` : ""}` });
       try {
         for (let turn = 0; turn < 6; turn++) {
-          const providerResponse = await invokeModel(userId, projectId, candidate, messages, AGENT_TOOL_DEFINITIONS, async (chunk) => { await emit({ type: "delta", message: chunk }); });
+          if (signal?.aborted) break;
+          const providerResponse = await invokeModel(userId, projectId, candidate, messages, AGENT_TOOL_DEFINITIONS, async (chunk) => { await emit({ type: "delta", message: chunk }); }, signal);
           if (providerResponse.text) responseText += providerResponse.text;
           if (!providerResponse.toolCalls.length) {
             if (mode === "plan") {
@@ -309,6 +312,7 @@ export async function runAgentSession(input: {
         const kind = (error as { providerErrorKind?: ProviderErrorKind })?.providerErrorKind || "unknown";
         providerFailures.push({ modelId: candidate.id, label: candidate.label, kind });
         fallbackFrom = fallbackFrom || candidate.id;
+        if (signal?.aborted) break;
         await emit({ type: "fallback", message: `${candidate.label} failed (${PROVIDER_ERROR_KIND_LABELS[kind]}). Switching to next eligible model.` });
         if (candidate.id === "nexly-local-architect") break;
       }
