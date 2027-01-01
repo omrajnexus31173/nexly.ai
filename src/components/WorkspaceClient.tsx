@@ -47,6 +47,7 @@ import {
 import { Brand } from "./Brand";
 import { ThemeToggle } from "./ThemeToggle";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { UsageRing } from "./UsageRing";
 import { looksLikePdf, sniffImageMediaType } from "@/lib/attachments";
 import { CheckpointsModal, DeployModal, GitHubModal, type WorkspaceProject } from "./WorkspaceModals";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
@@ -203,6 +204,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [navQuery, setNavQuery] = useState("");
   const [fileQuery, setFileQuery] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  // Bumped after every agent run (success or failure) and on conversation
+  // switch so the header usage ring re-reads the server ledger promptly.
+  const [usageRefresh, setUsageRefresh] = useState(0);
   const [lastFailed, setLastFailed] = useState<{ prompt: string; mode: OperatingMode; attachments: ComposerAttachment[] } | null>(null);
   const [lastChangedPaths, setLastChangedPaths] = useState<string[]>([]);
   const [imagePrompt, setImagePrompt] = useState("");
@@ -508,6 +512,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     } finally {
       abortRef.current = null;
       setAgentBusy(false);
+      setUsageRefresh((v) => v + 1);
     }
   }
 
@@ -643,6 +648,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         </div>
       </div>
       <div className="flex items-center gap-1.5">
+        <UsageRing refreshToken={usageRefresh} />
         <button className="nx-button sm" onClick={() => setModal("checkpoints")} title="Checkpoints & recovery history"><History size={14} /> <span className="hidden xl:inline">History</span></button>
         <button className="nx-button sm primary" onClick={() => setModal("deploy")} title="Deploy with Vercel"><Rocket size={14} /> <span className="ws-hide-mobile">{bundle.project.deploymentUrl ? "Live" : "Deploy"}</span></button>
         <div className="ws-menu-wrap">
@@ -712,7 +718,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           <div className="ws-nav-label mt-3">Chats · this project</div>
           {filteredConversations.map((c) => (
             <div key={c.id} className={`ws-nav-row ${c.id === activeConversationId ? "active" : ""}`}>
-              <button onClick={() => { setActiveConversationId(c.id); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); setDrawerOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+              <button onClick={() => { setActiveConversationId(c.id); setUsageRefresh((v) => v + 1); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); setDrawerOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
                 <MessageSquare size={13} className="shrink-0" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[12px] font-semibold">{c.title}</span>
