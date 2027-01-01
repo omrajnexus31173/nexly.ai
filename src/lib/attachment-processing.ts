@@ -53,6 +53,10 @@ export async function prepareAttachments(
   if (!Array.isArray(raw)) return { context: "", images, userImageNames, rejected, metadata };
 
   const items = raw.slice(0, MAX_ATTACHMENTS);
+  const pdfCount = items.filter((i) => i && typeof i === "object" && (i as Record<string, unknown>).kind === "pdf").length;
+  // One shared context budget across all PDFs — two attachments must not
+  // silently double the prompt (and cost) of one.
+  const pdfBudgetEach = Math.max(12_000, Math.floor(PDF_CONTEXT_BUDGET_CHARS / Math.max(1, pdfCount)));
 
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
@@ -91,9 +95,21 @@ export async function prepareAttachments(
             else if (phase === "render") onProgress?.(`Preparing page images from "${name}" (${done}/${total})…`);
           },
         });
-        const selection = selectPdfContext(extraction, name, referenced, PDF_CONTEXT_BUDGET_CHARS);
+        const selection = selectPdfContext(extraction, name, referenced, pdfBudgetEach);
         contextParts.push(selection.text);
 
+        // Page-specific questions must never be silently answered from a
+          // different page: if the user named a page beyond the document,
+          // say so explicitly in the context the model reads.
+        const namedPages = new Set<number>();
+        for (const m of prompt.matchAll(/\bpages?\s+(\d+)(?:\s*(?:-|–|—|to)\s*(\d+))?/gi)) {
+          namedPages.add(Number(m[1]));
+          if (m[2]) namedPages.add(Number(m[2]));
+        }
+        const missingRefs = [...namedPages].filter((n) => n > extraction.pageCount).sort((a, b) => a - b);
+        if (missingRefs.length) {
+          contextParts.push(`[The user asked about page ${missingRefs.join(", ")}, but "${name}" has only ${extraction.pageCount} page(s) — that page does not exist in this document. Tell the user clearly instead of answering from another page.]`);
+        }
         const renderedPageNames: string[] = [];
         for (const page of extraction.pages) {
           if (page.image) {
@@ -123,6 +139,15 @@ export async function prepareAttachments(
         : "could not be processed";
       rejected.push({ name, reason: `"${name}" ${reason}.` });
     }
+  }
+
+  // Source-grounding discipline for everything the model is about to see:
+  // attached content is evidence, and the model must not embellish it.
+  if (userImageNames.length || pdfCount > 0) {
+    contextParts.push(`[Attachment grounding rules: Describe only what is actually visible or readable in the attachments. Clearly separate (1) directly visible/readable content, (2) reasonable interpretation, (3) general background knowledge, and (4) unreadable or missing information. Quote every number, name, date, and label exactly as shown — preserve commas, decimals, currencies, units, dates, and parenthesized negatives; never adjust a displayed total so the arithmetic balances (if displayed values don't sum due to rounding, preserve both and flag the discrepancy). Do not attribute technologies, authentication methods, steps, or findings that the attachment does not show. If a detail is unreadable or absent, say so instead of guessing. Cite PDF pages like [Page 6] when referencing document content. For diagrams and figures, identify components and explain relationships, arrow directions, and flow sequence as shown — distinguish the explicitly drawn workflow from typical production behavior.]`);
+  }
+  if (pdfCount > 0 && /summar/i.test(prompt)) {
+    contextParts.push(`[Summarization coverage for attached PDF(s): cover the title and authors only if actually present, the abstract and research objective, each major section, methodology in its actual sequence, datasets and experimental settings, exact numerical results, what key tables and figures show, comparisons and ablation studies, stated limitations, and the actual conclusion. Distinguish baseline results from proposed-method results and different datasets or splits. Where any value or name cannot be confidently read, mark it unverified rather than estimating it.]`);
   }
 
   const imageNote = userImageNames.length

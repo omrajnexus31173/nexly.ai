@@ -97,9 +97,10 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 /**
  * Images are identified by magic bytes (never the claimed MIME type) and,
- * when oversized, downscaled on a canvas to ≤1568px JPEG so the request
- * stays well under the serverless ~4.5 MB body limit while remaining
- * fully legible to vision models. Small images keep their original bytes.
+ * when oversized, downscaled on a canvas to ≤2048px JPEG (q0.9) so the
+ * request stays well under the serverless ~4.5 MB body limit while small
+ * print in tables/screenshots remains legible. Images already within
+ * 1.4 MB / 2576px keep their original lossless bytes.
  * The server re-sniffs and re-validates everything regardless.
  */
 async function readImageAttachment(file: File): Promise<ComposerAttachment> {
@@ -112,9 +113,9 @@ async function readImageAttachment(file: File): Promise<ComposerAttachment> {
   try {
     const bitmap = await createImageBitmap(new Blob([original], { type: mediaType }));
     const maxDim = Math.max(bitmap.width, bitmap.height);
-    const keepAnimatedGif = mediaType === "image/gif" && original.length <= 1_200_000;
-    if (!keepAnimatedGif && (maxDim > 1568 || original.length > 900_000)) {
-      const scale = Math.min(1, 1568 / maxDim);
+    const keepAnimatedGif = mediaType === "image/gif" && original.length <= 1_400_000;
+    if (!keepAnimatedGif && (maxDim > 2576 || original.length > 1_400_000)) {
+      const scale = Math.min(1, 2048 / maxDim);
       const canvas = document.createElement("canvas");
       canvas.width = Math.max(1, Math.round(bitmap.width * scale));
       canvas.height = Math.max(1, Math.round(bitmap.height * scale));
@@ -123,7 +124,7 @@ async function readImageAttachment(file: File): Promise<ComposerAttachment> {
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.87));
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
         if (blob) { bytes = new Uint8Array(await blob.arrayBuffer()); finalType = "image/jpeg"; }
       }
     }

@@ -32,6 +32,8 @@ export interface PdfPage {
   source: PdfPageSource;
   /** Rendered page image (image-only or diagram pages), base64 JPEG. */
   image?: { mediaType: "image/jpeg" | "image/png"; data: string };
+  /** Tesseract mean confidence 0-100 when text came from OCR. */
+  ocrConfidence?: number;
 }
 
 export interface PdfExtraction {
@@ -55,7 +57,7 @@ export interface PdfExtractOptions {
 }
 
 const TINY_TEXT_CHARS = 40;
-const RENDER_MAX_DIMENSION = 1568;
+const RENDER_MAX_DIMENSION = 2048;
 
 interface TextItemLike {
   str?: unknown;
@@ -67,7 +69,10 @@ interface TextItemLike {
 
 /** Reconstruct readable lines from pdfjs text items (y-grouped, x-sorted). */
 function itemsToText(items: TextItemLike[]): string {
-  const strings = items.filter((it) => typeof it.str === "string" && it.str.length > 0);
+  // pdfjs emits whitespace-only items for column gaps (width = gap size).
+  // Drop them as content and let the gap math below decide between a word
+  // space and a table cell separator.
+  const strings = items.filter((it) => typeof it.str === "string" && it.str.trim().length > 0);
   if (!strings.length) return "";
   interface Placed { str: string; x: number; y: number; w: number; h: number }
   const placed: Placed[] = strings.map((it) => ({
@@ -92,7 +97,13 @@ function itemsToText(items: TextItemLike[]): string {
       if (i > 0) {
         const prev = line[i - 1];
         const gap = cur.x - (prev.x + prev.w);
-        if (gap > prev.h * 0.25 && !out.endsWith(" ") && !cur.str.startsWith(" ")) out += " ";
+        if (!out.endsWith(" ") && !out.endsWith("|") && !cur.str.startsWith(" ")) {
+          // Wide gaps are table column boundaries — preserve them as cell
+          // separators so the model can reconstruct exact rows/columns
+          // instead of receiving space-collapsed mush.
+          if (gap > prev.h * 3) out += " | ";
+          else if (gap > prev.h * 0.25) out += " ";
+        }
       }
       out += cur.str;
     }
@@ -105,7 +116,7 @@ const normalize = (s: string) => s.replace(/\s+/g, " ").trim();
 
 // ---------- OCR (lazy singleton worker; degrades to null when unavailable) ----------
 
-type OcrWorker = { recognize: (img: Buffer) => Promise<{ data: { text: string } }>; terminate: () => Promise<unknown> };
+type OcrWorker = { recognize: (img: Buffer) => Promise<{ data: { text: string; confidence?: number } }>; terminate: () => Promise<unknown> };
 let ocrWorkerPromise: Promise<OcrWorker | null> | null = null;
 
 async function getOcrWorker(): Promise<OcrWorker | null> {
@@ -150,17 +161,19 @@ export async function shutdownOcrWorker(): Promise<void> {
   try { await worker?.terminate(); } catch { /* already gone */ }
 }
 
-async function ocrImage(bytes: Buffer): Promise<string> {
+async function ocrImage(bytes: Buffer): Promise<{ text: string; confidence: number }> {
   const worker = await getOcrWorker();
-  if (!worker) return "";
+  if (!worker) return { text: "", confidence: 0 };
   const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("ocr-timeout")), 45_000));
   try {
     const { data } = await Promise.race([worker.recognize(bytes), timeout]);
-    return data?.text?.trim() || "";
+    return { text: data?.text?.trim() || "", confidence: typeof data?.confidence === "number" ? data.confidence : 0 };
   } catch {
-    return "";
+    return { text: "", confidence: 0 };
   }
 }
+
+const MIN_USABLE_OCR_CONFIDENCE = 50;
 
 // ---------- main extraction ----------
 
@@ -203,9 +216,14 @@ export async function extractPdf(bytes: Uint8Array, options: PdfExtractOptions =
     const tc = await page.getTextContent();
     const text = itemsToText((tc.items || []) as TextItemLike[]);
     const tiny = normalize(text).length < TINY_TEXT_CHARS;
+    const textLen = normalize(text).length;
+    // Pages the user explicitly asked about are always rendered so the
+    // vision model sees their figures/tables/layout, not just the text
+    // layer. Sparse pages with embedded images (figure + caption) too.
+    const mustRender = priority.has(n);
 
     let hasImage = false;
-    if (tiny || normalize(text).length < 300) {
+    if (tiny || textLen < 1200 || mustRender) {
       try {
         const ops = await page.getOperatorList();
         const paint = pdfjs.OPS?.paintImageXObject;
@@ -214,7 +232,8 @@ export async function extractPdf(bytes: Uint8Array, options: PdfExtractOptions =
       } catch { hasImage = false; }
     }
 
-    if (!tiny && !hasImage) {
+    const figurePage = hasImage && textLen < 800;
+    if (!tiny && !figurePage && !mustRender) {
       pages[n - 1] = { page: n, text, source: "text" };
     } else {
       // Defer rendering/OCR until all text pages are done (progress order).
@@ -239,13 +258,14 @@ export async function extractPdf(bytes: Uint8Array, options: PdfExtractOptions =
   for (const cand of ordered) {
     const slot = pages[cand.index];
     if (rendered >= maxRendered && ocrDone >= maxOcr) {
-      if (slot.source !== "mixed") unreadPageNumbers.push(cand.pageNumber);
+      if (!cand.wantsOcr) slot.source = "text"; // text layer exists; just no render
+      else if (slot.source === "none") unreadPageNumbers.push(cand.pageNumber);
       continue;
     }
      
     const page: any = await doc.getPage(cand.pageNumber);
     const baseViewport = page.getViewport({ scale: 1 });
-    const scale = Math.min(2, RENDER_MAX_DIMENSION / Math.max(baseViewport.width, baseViewport.height));
+    const scale = Math.min(3, RENDER_MAX_DIMENSION / Math.max(baseViewport.width, baseViewport.height));
     const viewport = page.getViewport({ scale });
     const canvas = createCanvas(Math.max(1, Math.floor(viewport.width)), Math.max(1, Math.floor(viewport.height)));
     const ctx = canvas.getContext("2d");
@@ -258,7 +278,7 @@ export async function extractPdf(bytes: Uint8Array, options: PdfExtractOptions =
     let mediaType: "image/jpeg" | "image/png" = "image/png";
     let encoded: Buffer;
     try {
-      encoded = canvas.encodeSync("jpeg", 85);
+      encoded = canvas.encodeSync("jpeg", 88);
       mediaType = "image/jpeg";
     } catch {
       encoded = canvas.toBuffer("image/png");
@@ -269,10 +289,11 @@ export async function extractPdf(bytes: Uint8Array, options: PdfExtractOptions =
       if (ocrDone < maxOcr) {
         ocrDone++;
         options.onProgress?.("ocr", ocrDone, imagePageCandidates.filter((c) => c.wantsOcr).length);
-        const ocrText = await ocrImage(encoded);
-        if (normalize(ocrText).length >= TINY_TEXT_CHARS) {
-          slot.text = ocrText;
+        const ocr = await ocrImage(encoded);
+        if (normalize(ocr.text).length >= TINY_TEXT_CHARS && ocr.confidence >= MIN_USABLE_OCR_CONFIDENCE) {
+          slot.text = ocr.text;
           slot.source = "ocr";
+          slot.ocrConfidence = ocr.confidence;
           ocrPageNumbers.push(cand.pageNumber);
         } else {
           slot.source = "image"; // vision models can still read it; text models cannot
@@ -334,7 +355,10 @@ export function selectPdfContext(
     return `${base}\nBecause the document is long, the text below includes pages ${ranges} only (prioritizing pages you mentioned). ${omittedCount} page(s) omitted due to length — if the answer needs an omitted page, tell the user which page to ask about next instead of guessing its contents.`;
   };
   const renderPage = (p: PdfPage) => {
-    const tag = p.source === "ocr" ? `[Page ${p.page} — scanned image, read via OCR]` : `[Page ${p.page}]`;
+    const lowConf = p.source === "ocr" && p.ocrConfidence !== undefined && p.ocrConfidence < 70;
+    const tag = p.source === "ocr"
+      ? `[Page ${p.page} — scanned image, read via OCR${lowConf ? ", low confidence — verify any quoted numbers against the page image" : ""}]`
+      : `[Page ${p.page}]`;
     return `${tag}\n${p.text || "(no extractable text — see attached page image if provided)"}`;
   };
 
