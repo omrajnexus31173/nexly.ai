@@ -345,6 +345,32 @@ function isAllowedProviderHost(hostname: string): boolean {
   return REDIRECT_ALLOWED_HOST_SUFFIXES.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
 }
 
+function parseIpv6Groups(ip: string): number[] | null {
+  let text = ip.toLowerCase();
+  const dotted = text.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (dotted) {
+    const bytes = dotted.slice(1).map(Number);
+    if (bytes.some((b) => b > 255)) return null;
+    const hex = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+    text = `${text.slice(0, dotted.index)}${hex.slice(0, 4)}:${hex.slice(4)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const groups = part.split(":").map((g) => parseInt(g, 16));
+    return groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
+  };
+  const head = parsePart(halves[0]);
+  if (!head) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const tail = parsePart(halves[1]);
+  if (!tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...Array(missing).fill(0), ...tail];
+}
+
 export function isPrivateOrReservedIp(ip: string): boolean {
   const version = isIP(ip);
   if (version === 4) {
@@ -356,29 +382,54 @@ export function isPrivateOrReservedIp(ip: string): boolean {
       || (a === 100 && b >= 64 && b <= 127);
   }
   if (version === 6) {
-    const lower = ip.toLowerCase();
-    if (lower.startsWith("::ffff:")) {
-      const mapped = lower.slice("::ffff:".length);
-      if (isIP(mapped) === 4) return isPrivateOrReservedIp(mapped);
-    }
-    return lower === "::1" || lower === "::"
-      || lower.startsWith("fc") || lower.startsWith("fd")
-      || lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")
-      || lower.startsWith("ff");
+    // Representation-independent classification on numeric groups,
+    // so compressed, expanded, dotted-embedded, and hex-form
+    // spellings of the same address classify identically
+    // (::1 == 0:0:0:0:0:0:0:1, ::ffff:127.0.0.1 == ::ffff:7f00:1).
+    const g = parseIpv6Groups(ip);
+    if (!g) return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
+    const embeddedV4 = (hi: number, lo: number) => `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    const isMapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+    const isNat64 = g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    if (isMapped || isNat64) return isPrivateOrReservedIp(embeddedV4(g6, g7));
+    if (g0 === 0x2002) return isPrivateOrReservedIp(embeddedV4(g1, g2)); // 6to4 embeds its v4 site in g1-g2
+    if (g.every((x) => x === 0)) return true; // :: unspecified
+    if (g[7] === 1 && g.slice(0, 7).every((x) => x === 0)) return true; // ::1 loopback
+    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+    if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
   }
   return true;
 }
 
-async function assertHostResolvesToPublicIps(hostname: string, resolveHostIps: (hostname: string) => Promise<string[]>): Promise<void> {
+// FAIL-CLOSED policy (changed explicitly in the DNS security
+// follow-up; PR #24 failed open on resolver errors): any resolver
+// throw, timeout (bounded by the caller's remaining attempt
+// budget), or empty answer rejects the attempt WITHOUT fetching.
+// Rationale: fail-open let a DNS interferer skip the check by
+// inducing a lookup error while the fetch re-resolved privately;
+// and a real fetch needs the same resolver, so a broken resolver
+// fails the attempt either way. Hostname allowlisting always runs
+// before this function, independent of resolver health.
+async function assertHostResolvesToPublicIps(hostname: string, resolveHostIps: (hostname: string) => Promise<string[]>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let addresses: string[];
   try {
-    addresses = await resolveHostIps(hostname);
-  } catch {
-    // Fail open on resolver errors only: the hostname allowlist is
-    // the primary SSRF control (only provider-operated hosts are
-    // ever requested), and a broken resolver must not take down
-    // search that the fetch itself would fail or succeed on.
-    return;
+    addresses = await Promise.race([
+      resolveHostIps(hostname),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`DNS resolution timed out for ${hostname}`)), timeoutMs);
+      }),
+    ]);
+  } catch (error) {
+    throw new Error(`Disallowed DNS resolution failure for ${hostname}: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (!addresses.length) {
+    throw new Error(`Disallowed empty DNS resolution for ${hostname}`);
   }
   if (addresses.some((ip) => isPrivateOrReservedIp(ip))) {
     throw new Error(`Disallowed private/reserved IP resolution for ${hostname}`);
@@ -408,6 +459,7 @@ async function fetchCappedText(
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
   if (externalSignal) externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  const fetchStartedAt = Date.now();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     if (externalSignal?.aborted) throw new Error("aborted");
@@ -427,7 +479,9 @@ async function fetchCappedText(
         if (error instanceof Error && error.message.startsWith("Disallowed request host")) throw error;
         throw new Error("Invalid request URL");
       }
-      if (resolveHostIps) await assertHostResolvesToPublicIps(requestHost, resolveHostIps);
+      if (resolveHostIps) {
+        await assertHostResolvesToPublicIps(requestHost, resolveHostIps, Math.max(1, timeoutMs - (Date.now() - fetchStartedAt)));
+      }
       const response = await fetchFn(currentUrl, {
         signal: controller.signal,
         headers: { "User-Agent": userAgent || USER_AGENT, Accept: accept, ...(extraHeaders || {}) },

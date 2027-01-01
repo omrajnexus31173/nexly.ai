@@ -533,6 +533,155 @@ describe("sign-off: DNS resolution SSRF check + pre-aborted signal", () => {
   });
 });
 
+describe("PR24 DNS audit: mixed answers, mapped IPv6 forms, per-hop DNS, resolver failures", () => {
+  const IA_BODY = { Heading: "India", AbstractURL: "https://example.org/wiki", AbstractText: "India abstract text." };
+  const PUBLIC = ["93.184.216.34"];
+
+  it("classifier is representation-independent: hex/expanded/mapped/NAT64/6to4 forms classify like dotted forms", () => {
+    for (const ip of [
+      "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:10.0.0.1", "0:0:0:0:0:ffff:10.0.0.1",
+      "0:0:0:0:0:0:0:1", "fe80::1", "febf::1", "fc00::1", "fd99::1", "ff02::1",
+      "64:ff9b::a9fe:a9fe", "2002:7f00:1::", "2002:a9fe:a9fe::",
+    ]) {
+      assert.equal(webSearch.isPrivateOrReservedIp(ip), true, ip);
+    }
+    for (const ip of ["::ffff:8.8.8.8", "::ffff:808:808", "2600:1409:9800:ac::172e:e4a5", "2001:4860:4860::8888", "64:ff9b::808:808", "2002:808:808::"]) {
+      assert.equal(webSearch.isPrivateOrReservedIp(ip), false, ip);
+    }
+  });
+
+  it("TEST 1 mixed DNS answers: one loopback among publics rejects the hostname entirely, zero requests to it", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      resolveHostIps: async (host) => host.includes("lite.duckduckgo.com") ? ["8.8.8.8", "127.0.0.1"] : PUBLIC,
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_BODY);
+        if (url.includes("lite.duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!fetched.some((u) => u.includes("lite.duckduckgo.com")), "mixed-answer host never fetched");
+
+    const allPublic = await webSearch.searchWeb("India", {
+      resolveHostIps: async () => ["8.8.8.8", "1.1.1.1"],
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("lite.duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(allPublic.source, "duckduckgo-lite", "all-public multi-record answers proceed normally");
+  });
+
+  it("TEST 3 redirect DNS: destination resolving private is rejected before any request to it", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      resolveHostIps: async (host) => host.includes("bing.com") ? ["10.0.0.9"] : PUBLIC,
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("lite.duckduckgo.com")) return new Response(null, { status: 302, headers: { location: "https://www.bing.com/search?q=India" } });
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_BODY);
+        if (url.includes("bing.com")) return new Response(BING_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(fetched.some((u) => u.includes("lite.duckduckgo.com")), "initial provider was fetched");
+    assert.ok(!fetched.some((u) => u.includes("bing.com")), "private-resolving redirect destination never fetched");
+  });
+
+  it("TEST 3b every hop validated: second-hop redirect to a private-resolving host is never fetched", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      resolveHostIps: async (host) => host.includes("yahoo.com") ? ["192.168.1.5"] : PUBLIC,
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("lite.duckduckgo.com")) return new Response(null, { status: 302, headers: { location: "https://www.bing.com/search?q=India" } });
+        if (url.includes("bing.com")) return new Response(null, { status: 302, headers: { location: "https://search.yahoo.com/search?p=India" } });
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_BODY);
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(fetched.some((u) => u.includes("bing.com")), "first hop fetched");
+    assert.ok(!fetched.some((u) => u.includes("yahoo.com")), "second-hop private destination never fetched");
+  });
+
+  it("TEST 4 resolver throws: fail-closed, host never fetched, chain falls through", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      resolveHostIps: async (host) => {
+        if (host.includes("lite.duckduckgo.com")) throw new Error("ESERVFAIL");
+        return PUBLIC;
+      },
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_BODY);
+        if (url.includes("lite.duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!fetched.some((u) => u.includes("lite.duckduckgo.com")), "resolver-error host never fetched (fail closed)");
+  });
+
+  it("TEST 4 resolver hangs: bounded by attempt budget, fail-closed, chain falls through quickly", async () => {
+    const fetched: string[] = [];
+    const started = Date.now();
+    const outcome = await webSearch.searchWeb("India", {
+      timeoutMs: 50,
+      resolveHostIps: async (host) => {
+        if (host.includes("lite.duckduckgo.com")) return await new Promise<string[]>(() => undefined);
+        return PUBLIC;
+      },
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_BODY);
+        if (url.includes("lite.duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!fetched.some((u) => u.includes("lite.duckduckgo.com")), "hanging-resolver host never fetched");
+    assert.ok(Date.now() - started < 3000, "DNS wait was bounded, not hung");
+  });
+
+  it("TEST 4 empty DNS answer: fail-closed, host never fetched", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      resolveHostIps: async (host) => host.includes("lite.duckduckgo.com") ? [] : PUBLIC,
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_BODY);
+        if (url.includes("lite.duckduckgo.com")) return new Response(LITE_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!fetched.some((u) => u.includes("lite.duckduckgo.com")), "empty-answer host never fetched (fail closed)");
+  });
+
+  it("hostname allowlist runs regardless of resolver health: evil redirect target rejected, never fetched, even though its resolver would throw", async () => {
+    const fetched: string[] = [];
+    const outcome = await webSearch.searchWeb("India", {
+      resolveHostIps: async (host) => {
+        if (host.includes("evil")) throw new Error("SERVFAIL");
+        return PUBLIC;
+      },
+      fetchFn: async (url) => {
+        fetched.push(url);
+        if (url.includes("lite.duckduckgo.com")) return new Response(null, { status: 302, headers: { location: "https://evil.example/phish" } });
+        if (url.includes("api.duckduckgo.com")) return jsonRes(IA_BODY);
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "duckduckgo-instant-answer");
+    assert.ok(!fetched.some((u) => u.includes("evil.example")), "non-allowlisted host rejected on hostname alone, before DNS/fetch");
+  });
+});
+
 describe("web_search tool executor (independent of DB/project files)", () => {
   it("returns results with the untrusted-content note; empty query fails honestly", async () => {
     requests.length = 0;
