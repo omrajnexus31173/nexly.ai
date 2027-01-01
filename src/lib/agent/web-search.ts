@@ -1,40 +1,92 @@
-// Web search + page scraping for the agent, powered exclusively by
-// Firecrawl (https://api.firecrawl.dev/v2).
+// Unified web search orchestration for the agent.
 //
-// Why Firecrawl only: free scrape-based backends (DuckDuckGo, Bing,
-// ...) bot-wall datacenter IPs such as Vercel's (production saw HTTP
-// 403s). Firecrawl is a proper API — search costs 2 credits per 10
-// results and a scrape 1 credit/page on a shared balance. The free
-// plan (verified on firecrawl.dev/pricing) is $0 with no card:
-// 1,000 credits/month refreshed monthly, 10 search requests/minute.
-// There is deliberately NO fallback to any other provider: when
-// FIRECRAWL_API_KEY is not set on the server, callers get an honest
-// configuration error instead of silently scraping someone else.
+// One entry point (`searchWeb`) over five providers (see
+// search-providers.ts): Firecrawl (primary general search +
+// scraping), Tavily and Exa (AI/semantic research), SerpApi (Google
+// SERP discovery, conserved as a late fallback), and Wikipedia
+// (supplementary encyclopedic knowledge via the official MediaWiki
+// Action API, no key required). There is no Brave Search anywhere.
 //
-// Security posture:
-// - The API key is server-side only (env FIRECRAWL_API_KEY), read at
-//   call time, never logged, never sent to the browser. Injected
-//   fetchFn (tests) never reads the env, keeping tests hermetic.
-// - Credential-shaped queries are refused before any network call.
-// - Result URLs are strictly validated (http/https only); titles and
-//   snippets are sanitized and treated everywhere as UNTRUSTED
-//   external data, never as instructions.
-// - Scraping validates the target URL (public http/https only; no
-//   embedded credentials, localhost/internal names, or private /
-//   reserved IP literals) because Firecrawl fetches on our behalf.
-// - Requests are size-capped and time-bounded; caller aborts and
-//   timeouts are distinguished from upstream errors.
+// Selection is deterministic and quota-aware:
+// - Research-intent queries prefer Exa/Tavily; general/current
+//   queries prefer Firecrawl, then Tavily, SerpApi, Exa.
+// - Only providers with a configured key are called (Wikipedia
+//   needs none); providers in cooldown after quota/rate-limit/auth
+//   failures are skipped instead of hammered.
+// - For encyclopedic-appropriate queries Wikipedia runs once in
+//   parallel as a supplement; results are merged and de-duplicated
+//   by canonical URL with the primary provider's ranking preserved.
+// - Fallback is sequential and bounded (30s overall deadline): the
+//   first provider returning results wins; abort always stops
+//   everything. If every provider fails, the caller gets an honest
+//   error listing each failure — never fabricated results.
+//
+// `scrapeWebpage` remains Firecrawl-backed for arbitrary pages;
+// wikipedia.org URLs are served by the MediaWiki API directly
+// (free, attributed CC BY-SA), falling back to Firecrawl on error.
 import { isIP } from "node:net";
+import {
+  clampMaxBytes,
+  clampMaxResults,
+  containsSecretLikeQuery,
+  decodeHtmlEntities,
+  fetchWikipediaArticle,
+  getSearchProviderStats,
+  isWikipediaAppropriateQuery,
+  parseFirecrawlSearchResults,
+  parseWikipediaSearchJson,
+  ProviderSearchError,
+  PROVIDER_LABELS,
+  PROVIDER_TIMEOUTS_MS,
+  providerCoolingDown,
+  readBodyCapped,
+  recordProviderAttempt,
+  recordProviderFailure,
+  recordProviderSuccess,
+  resetSearchProviderStats,
+  resolveProviderKey,
+  sanitizeHttpUrl,
+  searchExa,
+  searchFirecrawl,
+  searchSerpApi,
+  searchTavily,
+  searchWikipedia,
+  stripHtml,
+  wikipediaTitleFromUrl,
+  withTimeout,
+} from "./search-providers";
+import type {
+  FetchFn,
+  ProviderCallOptions,
+  ProviderResult,
+  SearchProviderName,
+} from "./search-providers";
+
+export {
+  containsSecretLikeQuery,
+  decodeHtmlEntities,
+  getSearchProviderStats,
+  isWikipediaAppropriateQuery,
+  parseFirecrawlSearchResults,
+  parseWikipediaSearchJson,
+  ProviderSearchError,
+  resetSearchProviderStats,
+  sanitizeHttpUrl,
+  stripHtml,
+};
+export type { FetchFn, ProviderCallOptions, ProviderResult, SearchProviderName };
 
 export interface WebSearchResult {
   title: string;
   url: string;
   snippet: string;
+  provider?: SearchProviderName;
+  score?: number;
 }
 
 export interface WebSearchOutcome {
   query: string;
-  source: "firecrawl" | "none";
+  source: "firecrawl" | "tavily" | "exa" | "serpapi" | "wikipedia" | "multi" | "none";
   results: WebSearchResult[];
 }
 
@@ -45,10 +97,18 @@ export interface WebScrapeOutcome {
   markdown: string;
   truncated: boolean;
   statusCode?: number;
+  provider?: "firecrawl" | "wikipedia";
+  attribution?: string;
 }
 
-// Raised when FIRECRAWL_API_KEY is absent: a deployment/configuration
-// problem the site owner must fix, distinct from an upstream failure.
+export interface SearchWebOptions extends ProviderCallOptions {
+  overallDeadlineMs?: number;
+  /** Explicit provider chain (order respected); defaults to intent-based planning. */
+  providers?: SearchProviderName[];
+}
+
+// Raised when no search provider is configured for a query: a
+// deployment/configuration problem the site owner must fix.
 export class WebSearchConfigError extends Error {
   readonly code = "web_search_not_configured";
   constructor(message?: string) {
@@ -58,96 +118,12 @@ export class WebSearchConfigError extends Error {
 }
 
 const FIRECRAWL_BASE_URL = "https://api.firecrawl.dev";
-const SEARCH_PATH = "/v2/search";
-const SCRAPE_PATH = "/v2/scrape";
-const DEFAULT_MAX_RESULTS = 5;
-const HARD_MAX_RESULTS = 10;
-const DEFAULT_TIMEOUT_MS = 25_000;
-const DEFAULT_SCRAPE_TIMEOUT_MS = 30_000;
-const DEFAULT_MAX_BYTES = 1_048_576;
-const HARD_MAX_BYTES = 5_000_000;
 const MAX_QUERY_CHARS = 500;
 const MAX_SCRAPE_CHARS = 12_000;
+const DEFAULT_SCRAPE_TIMEOUT_MS = 30_000;
+const DEFAULT_OVERALL_DEADLINE_MS = 30_000;
+const HARD_OVERALL_DEADLINE_MS = 60_000;
 
-type FetchFn = (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: string; method?: string; body?: string }) => Promise<Response>;
-
-interface FirecrawlOptions {
-  maxResults?: number;
-  fetchFn?: FetchFn;
-  timeoutMs?: number;
-  maxBytes?: number;
-  apiKey?: string;
-  signal?: AbortSignal;
-}
-
-function clampMaxResults(value: number | undefined): number {
-  if (!value || !Number.isFinite(value)) return DEFAULT_MAX_RESULTS;
-  return Math.min(HARD_MAX_RESULTS, Math.max(1, Math.floor(value)));
-}
-
-function clampMaxBytes(value: number | undefined): number {
-  if (!value || !Number.isFinite(value) || value <= 0) return DEFAULT_MAX_BYTES;
-  return Math.min(HARD_MAX_BYTES, Math.floor(value));
-}
-
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: "\"",
-  apos: "'",
-  nbsp: " ",
-};
-export function decodeHtmlEntities(text: string): string {
-  return text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (whole, entity: string) => {
-    if (entity.startsWith("#x") || entity.startsWith("#X")) {
-      const code = parseInt(entity.slice(2), 16);
-      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
-    }
-    if (entity.startsWith("#")) {
-      const code = parseInt(entity.slice(1), 10);
-      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
-    }
-    return NAMED_ENTITIES[entity.toLowerCase()] ?? whole;
-  });
-}
-export function stripHtml(html: string): string {
-  const withoutBlocks = html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
-  // Strip tags, decode entities, then strip again so entity-encoded
-  // tags (&lt;script&gt;) cannot reappear as markup-like text, and
-  // drop control characters that have no place in snippets.
-  const decoded = decodeHtmlEntities(withoutBlocks.replace(/<[^>]*>/g, " "));
-  return decoded
-    .replace(/<[^>]*>/g, " ")
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-export function sanitizeHttpUrl(rawUrl: string): string | null {
-  const cleaned = decodeHtmlEntities(rawUrl.trim());
-  if (!cleaned || /[\s\u0000-\u001F\u007F]/.test(cleaned)) return null;
-  const candidate = cleaned.startsWith("//") ? `https:${cleaned}` : cleaned;
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    return null;
-  }
-  return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : null;
-}
-// Deterministic backstop for the prompt-level "never put secrets in
-// search queries" rule: credential-shaped queries are refused before
-// any network call. Long random-looking tokens count only with >=3
-// character classes and not hex-only (so plain git SHAs still work).
-export function containsSecretLikeQuery(query: string): boolean {
-  if (/(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|Bearer\s+\S+|(password|passwd|api[_-]?key|apikey|secret|access[_-]?token)\s*[:=]\s*\S+)/i.test(query)) return true;
-  const tokens = query.match(/[A-Za-z0-9_-]{40,}/g) || [];
-  return tokens.some((token) => {
-    if (/^[0-9a-fA-F]+$/.test(token)) return false;
-    const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[_-]/].filter((re) => re.test(token)).length;
-    return classes >= 3;
-  });
-}
 function parseIpv6Groups(ip: string): number[] | null {
   let text = ip.toLowerCase();
   const dotted = text.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
@@ -237,63 +213,33 @@ export function isPrivateOrReservedIp(ip: string): boolean {
 // and a real fetch needs the same resolver, so a broken resolver
 // fails the attempt either way. Hostname allowlisting always runs
 // before this function, independent of resolver health.
-// Resolve the server Firecrawl key. Injected fetchFn (tests) never
-// reads the env unless a key is passed explicitly — deterministic.
-function resolveApiKey(options: FirecrawlOptions): string {
-  const key = options.apiKey ?? (options.fetchFn ? undefined : process.env.FIRECRAWL_API_KEY);
-  if (!key || !key.trim()) throw new WebSearchConfigError();
-  return key.trim();
+// Scrape targets must be public web pages: Firecrawl fetches on our
+// behalf, so localhost/internal names, embedded credentials, and
+// private/reserved IP literals (including obfuscated IPv4 forms,
+// which the URL parser normalizes before this check) are refused
+// before any network call. Hostname DNS is Firecrawl-side; literal
+// rejections here stop the obvious SSRF-by-proxy cases.
+export function validateScrapeUrl(rawUrl: string): string | null {
+  const cleaned = sanitizeHttpUrl(rawUrl.trim());
+  if (!cleaned) return null;
+  let parsed: URL;
+  try { parsed = new URL(cleaned); } catch { return null; }
+  if (parsed.username || parsed.password) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host.includes("%")) return null;
+  if (
+    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
+    || host.endsWith(".internal") || host.endsWith(".home") || host.endsWith(".corp")
+    || host.endsWith(".lan") || host.endsWith(".intranet")
+  ) return null;
+  const bareHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (isIP(bareHost) && isPrivateOrReservedIp(bareHost)) return null;
+  return parsed.toString();
 }
-
-function cleanExternalText(value: unknown, maxChars: number): string {
-  if (typeof value !== "string") return "";
-  return stripHtml(value).slice(0, maxChars);
-}
-
-function withTimeout(external: AbortSignal | undefined, timeoutMs: number) {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
-  const onAbort = () => controller.abort();
-  if (external?.aborted) controller.abort();
-  else external?.addEventListener("abort", onAbort, { once: true });
-  return {
-    signal: controller.signal,
-    timedOut: () => timedOut,
-    cleanup: () => { clearTimeout(timer); external?.removeEventListener("abort", onAbort); },
-  };
-}
-
-async function readBodyCapped(res: Response, maxBytes: number, label: string): Promise<string> {
-  const body = (res as { body?: { getReader?: unknown } | null }).body;
-  if (body && typeof body.getReader === "function") {
-    const reader = (body as ReadableStream<Uint8Array>).getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new Error(`${label} response too large`);
-      }
-      chunks.push(value);
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
-    return new TextDecoder().decode(merged);
-  }
-  const text = await res.text();
-  if (text.length > maxBytes) throw new Error(`${label} response too large`);
-  return text;
-}
-
 function firecrawlStatusMessage(label: string, status: number, payload: Record<string, unknown> | null): string {
   const detail = typeof payload?.error === "string" ? `: ${stripHtml(payload.error).slice(0, 160)}` : "";
   if (status === 401 || status === 403) return `${label} authentication failed (HTTP ${status})${detail} — check that FIRECRAWL_API_KEY is set and valid`;
-  if (status === 402) return `${label} insufficient Firecrawl credits (HTTP 402)${detail} — the monthly credit allowance may be exhausted`;
+  if (status === 402) return `${label} insufficient credits (HTTP 402)${detail} — the monthly credit allowance may be exhausted`;
   if (status === 429) return `${label} rate limited (HTTP 429)${detail} — try again shortly`;
   if (status === 408) return `${label} timed out upstream (HTTP 408)${detail}`;
   if (status >= 500) return `${label} upstream unavailable (HTTP ${status})${detail}`;
@@ -337,96 +283,209 @@ async function postFirecrawl(
   if (!obj) throw new Error(`${label} returned an unreadable response (HTTP ${res.status})`);
   return obj;
 }
+// ---------------- orchestration ----------------
 
-export function parseFirecrawlSearchResults(payload: unknown, maxResults = DEFAULT_MAX_RESULTS): WebSearchResult[] {
-  const limit = clampMaxResults(maxResults);
-  const root = (payload && typeof payload === "object") ? payload as Record<string, unknown> : {};
-  const data = root.data;
-  const web = (() => {
-    if (Array.isArray(data)) return data;
-    if (data && typeof data === "object" && Array.isArray((data as Record<string, unknown>).web)) return (data as Record<string, unknown>).web as unknown[];
-    return [] as unknown[];
-  })();
-  const results: WebSearchResult[] = [];
-  const seen = new Set<string>();
-  for (const item of web) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const url = sanitizeHttpUrl(typeof rec.url === "string" ? rec.url : "");
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    const title = cleanExternalText(rec.title, 200) || url;
-    let snippet = cleanExternalText(rec.description, 320);
-    if (!snippet && typeof rec.markdown === "string") {
-      snippet = rec.markdown.replace(/\s+/g, " ").trim().slice(0, 320);
+const RESEARCH_SIGNAL = /\b(research|deep dive|deep-dive|in-depth|indepth|compare|comparison|versus|vs\.?|academic|studies|study|evidence|systematic review|literature review)\b/i;
+
+// Deterministic primary-provider ordering by intent. Wikipedia is
+// never in this chain — it is a parallel supplement (or an explicit
+// choice), not a general-search replacement.
+export function planProviderOrder(query: string): SearchProviderName[] {
+  return RESEARCH_SIGNAL.test(query)
+    ? ["exa", "tavily", "firecrawl", "serpapi"]
+    : ["firecrawl", "tavily", "serpapi", "exa"];
+}
+
+const PROVIDER_SEARCH_FNS: Record<SearchProviderName, (query: string, options: ProviderCallOptions) => Promise<ProviderResult[]>> = {
+  firecrawl: searchFirecrawl,
+  tavily: searchTavily,
+  exa: searchExa,
+  serpapi: searchSerpApi,
+  wikipedia: searchWikipedia,
+};
+
+// Canonical key for cross-provider de-duplication: scheme/host case,
+// fragment, tracking parameters, and a trailing slash should not
+// split the same page into two results.
+export function canonicalUrlKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    u.protocol = u.protocol.toLowerCase();
+    u.hostname = u.hostname.toLowerCase();
+    for (const key of [...u.searchParams.keys()]) {
+      if (/^(utm_|fbclid$|gclid$|msclkid$)/i.test(key)) u.searchParams.delete(key);
     }
-    results.push({ title, url, snippet });
-    if (results.length >= limit) break;
+    let s = u.toString();
+    if (u.pathname.length > 1 && s.endsWith("/")) s = s.slice(0, -1);
+    return s;
+  } catch {
+    return rawUrl;
   }
-  return results;
 }
 
 export async function searchWeb(
   rawQuery: string,
-  options: FirecrawlOptions = {},
+  options: SearchWebOptions = {},
 ): Promise<WebSearchOutcome> {
   const query = Array.from(rawQuery.trim().replace(/\s+/g, " ")).slice(0, MAX_QUERY_CHARS).join("").trim();
   if (!query) throw new Error("Search query is required");
   if (containsSecretLikeQuery(query)) {
     throw new Error("Refused: query appears to contain credentials or a secret and was not sent to external search providers");
   }
-  const apiKey = resolveApiKey(options);
   const maxResults = clampMaxResults(options.maxResults);
-  const payload = await postFirecrawl(SEARCH_PATH, {
-    query,
-    limit: maxResults,
-    sources: [{ type: "web" }],
-  }, {
-    apiKey,
-    fetchFn: options.fetchFn || (globalThis.fetch as FetchFn),
-    timeoutMs: options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS,
-    maxBytes: clampMaxBytes(options.maxBytes),
-    signal: options.signal,
-    label: "Web search",
-  });
-  const results = parseFirecrawlSearchResults(payload, maxResults);
-  return { query, source: results.length ? "firecrawl" : "none", results };
+  const maxBytes = clampMaxBytes(options.maxBytes);
+  const fetchFn: FetchFn = options.fetchFn || (globalThis.fetch as FetchFn);
+  const signal = options.signal;
+  const overallDeadlineMs = options.overallDeadlineMs && options.overallDeadlineMs > 0
+    ? Math.min(options.overallDeadlineMs, HARD_OVERALL_DEADLINE_MS)
+    : DEFAULT_OVERALL_DEADLINE_MS;
+  const startedAt = Date.now();
+
+  const isConfigured = (name: SearchProviderName) => name === "wikipedia" || resolveProviderKey(name, options) !== undefined;
+  const explicit = options.providers && options.providers.length ? options.providers : null;
+  const chain = (explicit ?? planProviderOrder(query)).filter((n) => isConfigured(n));
+  const wikiInChain = chain.includes("wikipedia");
+  const wikiAppropriate = isWikipediaAppropriateQuery(query);
+  const supplementWiki = wikiAppropriate && !wikiInChain;
+
+  const attempts: string[] = [];
+  let responded = false;
+  let keyedResponded = false;
+
+  const runProvider = async (name: SearchProviderName): Promise<ProviderResult[]> => {
+    recordProviderAttempt(name);
+    const remaining = overallDeadlineMs - (Date.now() - startedAt);
+    const requestedTimeout = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : PROVIDER_TIMEOUTS_MS[name];
+    const timeoutMs = Math.max(1, Math.min(requestedTimeout, Math.max(remaining, 1)));
+    // Resolve the provider key against the caller's options BEFORE
+    // injecting fetchFn (injected fetchFn must not hide env keys from
+    // the provider's own hermetic resolution), then pass it explicitly.
+    const resolvedKey = resolveProviderKey(name, options);
+    const keyField = name === "firecrawl" ? "firecrawlApiKey" : name === "tavily" ? "tavilyApiKey" : name === "exa" ? "exaApiKey" : name === "serpapi" ? "serpapiApiKey" : null;
+    const providerOptions: ProviderCallOptions = {
+      ...options, fetchFn, timeoutMs, maxBytes, signal, maxResults,
+      ...(keyField && resolvedKey ? { [keyField]: resolvedKey } : {}),
+    };
+    try {
+      const results = await PROVIDER_SEARCH_FNS[name](query, providerOptions);
+      recordProviderSuccess(name);
+      responded = true;
+      if (name !== "wikipedia") keyedResponded = true;
+      return results;
+    } catch (error) {
+      if (signal?.aborted || (error instanceof ProviderSearchError && error.kind === "aborted")) {
+        throw new Error("Web search aborted");
+      }
+      const perr = error instanceof ProviderSearchError ? error : new ProviderSearchError(name, "unavailable", error instanceof Error ? error.message : String(error));
+      recordProviderFailure(name, perr.kind);
+      attempts.push(perr.message);
+      return [];
+    }
+  };
+
+  let wikiPromise: Promise<ProviderResult[]> | null = null;
+  if (supplementWiki) {
+    if (providerCoolingDown("wikipedia")) {
+      attempts.push("Wikipedia: skipped (temporarily cooling down)");
+    } else {
+      wikiPromise = runProvider("wikipedia");
+    }
+  }
+
+  let primary: ProviderResult[] = [];
+  let primaryProvider: SearchProviderName | null = null;
+  try {
+  for (const name of chain) {
+    if (signal?.aborted) throw new Error("Web search aborted");
+    if (providerCoolingDown(name)) {
+      attempts.push(`${PROVIDER_LABELS[name]}: skipped (cooling down after ${getSearchProviderStats()[name].lastErrorKind ?? "failure"})`);
+      continue;
+    }
+    const results = await runProvider(name);
+    if (results.length) {
+      primary = results;
+      primaryProvider = name;
+      break;
+    }
+  }
+  } catch (error) {
+    // Never leave the parallel Wikipedia supplement unhandled.
+    if (wikiPromise) await wikiPromise.catch(() => []);
+    throw error;
+  }
+
+  let wikiResults: ProviderResult[] = [];
+  if (wikiPromise) {
+    wikiResults = await wikiPromise;
+  }
+
+  const merged: WebSearchResult[] = [];
+  const seen = new Set<string>();
+  let wikiContributed = 0;
+  const pushAll = (list: ProviderResult[], isWikiSupplement: boolean) => {
+    for (const r of list) {
+      const key = canonicalUrlKey(r.url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(r);
+      if (isWikiSupplement) wikiContributed += 1;
+      if (merged.length >= maxResults) return;
+    }
+  };
+  pushAll(primary, false);
+  if (merged.length < maxResults) pushAll(wikiResults, true);
+
+  if (merged.length === 0) {
+    // "Responded empty" (none) only counts when a keyed provider
+    // actually answered, or when Wikipedia was the only provider in
+    // play. If every configured provider failed, surface the honest
+    // unavailable error even if the wiki supplement answered empty.
+    if (keyedResponded || (responded && chain.length === 0)) return { query, source: "none", results: [] };
+    if (chain.length === 0 && !wikiAppropriate) {
+      throw new WebSearchConfigError("Web search is not configured on this server: no search provider API keys are set (FIRECRAWL_API_KEY, TAVILY_API_KEY, EXA_API_KEY, SERPAPI_API_KEY) and Wikipedia is not applicable to this query. Add a free provider key to the server environment (see .env.example).");
+    }
+    throw new Error(`Web search unavailable right now (${attempts.length ? attempts.join("; ") : "all providers skipped"})`);
+  }
+
+  const source: WebSearchOutcome["source"] = primaryProvider && wikiContributed > 0 ? "multi" : (primaryProvider ?? "wikipedia");
+  return { query, source, results: merged };
 }
 
-// Scrape targets must be public web pages: Firecrawl fetches on our
-// behalf, so localhost/internal names, embedded credentials, and
-// private/reserved IP literals (including obfuscated IPv4 forms,
-// which the URL parser normalizes before this check) are refused
-// before any network call. Hostname DNS is Firecrawl-side; literal
-// rejections here stop the obvious SSRF-by-proxy cases.
-export function validateScrapeUrl(rawUrl: string): string | null {
-  const cleaned = sanitizeHttpUrl(rawUrl.trim());
-  if (!cleaned) return null;
-  let parsed: URL;
-  try { parsed = new URL(cleaned); } catch { return null; }
-  if (parsed.username || parsed.password) return null;
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host.includes("%")) return null;
-  if (
-    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
-    || host.endsWith(".internal") || host.endsWith(".home") || host.endsWith(".corp")
-    || host.endsWith(".lan") || host.endsWith(".intranet")
-  ) return null;
-  const bareHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  if (isIP(bareHost) && isPrivateOrReservedIp(bareHost)) return null;
-  return parsed.toString();
-}
+// ---------------- scraping (Firecrawl; Wikipedia via MediaWiki API) ----------------
 
 export async function scrapeWebpage(
   rawUrl: string,
-  options: FirecrawlOptions = {},
+  options: ProviderCallOptions = {},
 ): Promise<WebScrapeOutcome> {
   const url = validateScrapeUrl(rawUrl);
   if (!url) {
     throw new Error(`Invalid or unsafe URL for scraping (only public http(s) URLs without embedded credentials are allowed): ${String(rawUrl).slice(0, 200)}`);
   }
-  const apiKey = resolveApiKey(options);
-  const payload = await postFirecrawl(SCRAPE_PATH, {
+  const host = new URL(url).hostname.toLowerCase();
+  if (/(^|\.)wikipedia\.org$/.test(host)) {
+    const title = wikipediaTitleFromUrl(url);
+    if (title) {
+      try {
+        const article = await fetchWikipediaArticle(title, options);
+        return {
+          url: article.url,
+          title: article.title,
+          description: article.extract.replace(/\s+/g, " ").trim().slice(0, 320),
+          markdown: article.extract.slice(0, MAX_SCRAPE_CHARS),
+          truncated: article.extract.length > MAX_SCRAPE_CHARS,
+          provider: "wikipedia",
+          attribution: `Content from Wikipedia (${article.url}), CC BY-SA 4.0`,
+        };
+      } catch (error) {
+        if (options.signal?.aborted || (error instanceof ProviderSearchError && error.kind === "aborted")) throw error;
+        // Fall through to the Firecrawl scrape below.
+      }
+    }
+  }
+  const apiKey = resolveProviderKey("firecrawl", options);
+  if (!apiKey) throw new WebSearchConfigError();
+  const payload = await postFirecrawl("/v2/scrape", {
     url,
     formats: ["markdown"],
     onlyMainContent: true,
@@ -444,10 +503,16 @@ export async function scrapeWebpage(
   const sourceUrl = sanitizeHttpUrl(typeof metadata.sourceURL === "string" ? metadata.sourceURL : "") || sanitizeHttpUrl(typeof metadata.url === "string" ? metadata.url : "") || url;
   return {
     url: sourceUrl,
-    title: cleanExternalText(metadata.title, 200),
-    description: cleanExternalText(metadata.description, 320),
+    title: cleanExternalTextForScrape(metadata.title),
+    description: cleanExternalTextForScrape(metadata.description),
     markdown: markdown.slice(0, MAX_SCRAPE_CHARS),
     truncated: markdown.length > MAX_SCRAPE_CHARS,
     statusCode: typeof metadata.statusCode === "number" ? metadata.statusCode : undefined,
+    provider: "firecrawl",
   };
+}
+
+function cleanExternalTextForScrape(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return stripHtml(value).slice(0, 320);
 }
