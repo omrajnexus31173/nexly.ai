@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { modelUsageLogs, providerCredentials, userSettings } from "@/db/schema";
 import { decryptSecret } from "@/lib/security";
@@ -109,7 +109,7 @@ export async function getProviderStatus(userId: string): Promise<{ availability:
   // BOTH credential sources (Settings user keys and server environment keys).
   // providerCredentials.spentCents is kept as an all-time display counter only.
   const monthStart = currentMonthStart();
-  const spendRows = await db.select({ provider: modelUsageLogs.provider, total: sql<number>`coalesce(sum(${modelUsageLogs.costCents}), 0)` }).from(modelUsageLogs).where(and(eq(modelUsageLogs.userId, userId), eq(modelUsageLogs.status, "success"), gte(modelUsageLogs.createdAt, monthStart))).groupBy(modelUsageLogs.provider);
+  const spendRows = await db.select({ provider: modelUsageLogs.provider, total: sql<number>`coalesce(sum(${modelUsageLogs.costCents}), 0)` }).from(modelUsageLogs).where(committedSpendWhere(userId, monthStart)).groupBy(modelUsageLogs.provider);
   const spentByProvider = new Map(spendRows.map((row) => [row.provider, Number(row.total) || 0]));
   const availability: ProviderAvailability[] = (["openai", "anthropic", "gemini", "deepseek"] as ProviderId[]).map((provider) => {
     const row = byProvider.get(provider);
@@ -127,9 +127,119 @@ export async function getProviderStatus(userId: string): Promise<{ availability:
 }
 
 /**
+ * Budget reservations (concurrency-safe spending).
+ *
+ * Problem: budget checks read the ledger, then the provider call happens,
+ * then the cost row lands — N concurrent calls all pass the check against
+ * the same unspent budget and overshoot it. Fix: before calling a paid
+ * model, atomically reserve an estimate inside a transaction that takes a
+ * per-user advisory lock (serializing reservations per user), inserting a
+ * ledger row with status "reserved". Enforcement aggregates count
+ * settled successes PLUS fresh reservations as committed spend. On
+ * completion the row is settled to the actual cost ("success") or
+ * released at 0 ("error"). Rows abandoned by a killed call go stale after
+ * RESERVATION_TTL_MS and stop counting (self-healing). The header ring
+ * deliberately reports settled actuals only (getMonthlyUsageSummary).
+ */
+export const RESERVATION_TTL_MS = 300_000;
+
+function reservationFreshCutoff(): Date {
+  return new Date(Date.now() - RESERVATION_TTL_MS);
+}
+
+/** Ledger rows that count against the budget right now: settled successes
+ *  this period plus not-yet-stale reservations. */
+function committedSpendWhere(userId: string, monthStart: Date) {
+  return and(
+    eq(modelUsageLogs.userId, userId),
+    gte(modelUsageLogs.createdAt, monthStart),
+    or(
+      eq(modelUsageLogs.status, "success"),
+      and(eq(modelUsageLogs.status, "reserved"), gte(modelUsageLogs.createdAt, reservationFreshCutoff())),
+    ),
+  );
+}
+
+export interface BudgetReservation { id: string; reservedCents: number }
+
+function budgetExhaustedMessage(provider: string, spentCents: number): string {
+  return `${provider} budget is exhausted (spent $${(spentCents / 100).toFixed(2)}). Raise the budget in Settings or choose another model.`;
+}
+
+/**
+ * Atomically reserve estimated spend for a paid call. Throws a clear
+ * budget error (same wording as selection-time checks) when the monthly
+ * or per-provider budget has no room — callers (engine) fall back to the
+ * next candidate / free local model, exactly like a selection rejection.
+ */
+export async function reserveUsageBudget(userId: string, projectId: string | null, model: ModelDescriptor, messages: ChatMessage[]): Promise<BudgetReservation> {
+  // One retry on transient DB errors (serialization failures under lock
+  // contention, dropped connections): reservation is idempotent-safe to
+  // re-attempt because a failed attempt rolls its insert back. Budget
+  // rejections are deterministic and never retried.
+  try {
+    return await reserveUsageBudgetOnce(userId, projectId, model, messages);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "";
+    if (msg.includes("budget is exhausted") || msg.includes("Paid AI calls are blocked")) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    return reserveUsageBudgetOnce(userId, projectId, model, messages);
+  }
+}
+
+async function reserveUsageBudgetOnce(userId: string, projectId: string | null, model: ModelDescriptor, messages: ChatMessage[]): Promise<BudgetReservation> {
+  const status = await getProviderStatus(userId);
+  if (!status.allowPaidModels || status.monthlyBudgetCents <= 0) {
+    throw new Error("Paid AI calls are blocked. Enable paid usage and set a monthly budget in Settings first.");
+  }
+  const info = status.availability.find((p) => p.provider === model.provider);
+  const providerBudget = info?.budgetCents || status.monthlyBudgetCents;
+  const estInputTokens = Math.ceil(JSON.stringify(messages).length / 4);
+  const estimate = estimateCostCents(model, estInputTokens, model.maxOutputTokens);
+
+  const outcome = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${'nexly-budget:' + userId}))`);
+    const monthStart = currentMonthStart();
+    const [all, prov] = await Promise.all([
+      tx.select({ total: sql<number>`coalesce(sum(${modelUsageLogs.costCents}), 0)` }).from(modelUsageLogs).where(committedSpendWhere(userId, monthStart)),
+      tx.select({ total: sql<number>`coalesce(sum(${modelUsageLogs.costCents}), 0)` }).from(modelUsageLogs).where(and(committedSpendWhere(userId, monthStart), eq(modelUsageLogs.provider, model.provider))),
+    ]);
+    const total = Number(all[0]?.total) || 0;
+    const provTotal = Number(prov[0]?.total) || 0;
+    if (total >= status.monthlyBudgetCents) return { ok: false as const, spent: total };
+    if (provTotal >= providerBudget) return { ok: false as const, spent: provTotal };
+    const remaining = Math.min(status.monthlyBudgetCents - total, providerBudget - provTotal);
+    const reservedCents = Math.max(1, Math.min(estimate, remaining));
+    const [row] = await tx.insert(modelUsageLogs).values({
+      userId, projectId, provider: model.provider, model: model.id,
+      inputTokens: 0, outputTokens: 0, costCents: reservedCents,
+      status: "reserved", errorMessage: "budget reservation",
+    }).returning({ id: modelUsageLogs.id });
+    return { ok: true as const, id: row.id, reservedCents };
+  });
+
+  if (!outcome.ok) throw new Error(budgetExhaustedMessage(model.provider, outcome.spent));
+  return { id: outcome.id, reservedCents: outcome.reservedCents };
+}
+
+/** Settle a reservation to its final state. Bookkeeping must never break
+ *  the user-visible response, so failures are logged (id only, no content)
+ *  and swallowed; a stale "reserved" row self-heals via the TTL. */
+export async function settleBudgetReservation(id: string, values: { status: "success" | "error"; costCents: number; inputTokens: number; outputTokens: number; errorMessage?: string | null }): Promise<boolean> {
+  try {
+    const updated = await db.update(modelUsageLogs).set(values).where(eq(modelUsageLogs.id, id)).returning({ id: modelUsageLogs.id });
+    return updated.length > 0;
+  } catch {
+    console.error("usage reservation settle failed", id);
+    return false;
+  }
+}
+
+/**
  * Monthly usage for the account header ring, aggregated server-side from
- * the usage ledger (successful calls only — failed calls are logged with
- * cost 0 and never counted). The limit is the user's configured monthly
+ * the usage ledger (settled successes only — failed calls are logged
+ * with cost 0, in-flight reservations are not yet spend). The limit is
+ * the user's configured monthly
  * budget; per-provider sub-budgets still gate individual providers.
  */
 export async function getMonthlyUsageSummary(userId: string): Promise<UsageSummary> {
@@ -351,7 +461,18 @@ function openAIContent(m: ChatMessage, model: ModelDescriptor): unknown {
   ];
 }
 
-async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
+/** Fetch signal combining the per-call 90s timeout with the caller's
+ *  abort signal (client disconnect / Stop button), so an abandoned
+ *  request stops burning provider spend immediately instead of running
+ *  to the timeout. */
+function fetchSignal(external?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(90_000);
+  if (!external) return timeout;
+  const anyFn = (AbortSignal as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  return anyFn ? anyFn([timeout, external]) : external;
+}
+
+async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>, externalSignal?: AbortSignal): Promise<ProviderResponse> {
   const baseUrl = (model.provider === "deepseek" ? process.env.NEXLY_DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1" : process.env.NEXLY_OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
   const tools = toolDefs.length ? toolDefs.map((tool) => ({ type: "function" as const, function: { name: tool.name, description: tool.description, parameters: tool.parameters } })) : undefined;
   const requestBody: Record<string, unknown> = {
@@ -370,7 +491,7 @@ async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, mess
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify(requestBody),
-    signal: AbortSignal.timeout(90_000),
+    signal: fetchSignal(externalSignal),
   });
   if (!response.ok) throw new Error(`${model.provider.toUpperCase()} HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
   if (onDelta && response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -424,7 +545,7 @@ async function callOpenAICompatible(model: ModelDescriptor, apiKey: string, mess
   };
 }
 
-async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
+async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>, externalSignal?: AbortSignal): Promise<ProviderResponse> {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   const conversation = messages.filter((m) => m.role !== "system").map((m) => {
     if (m.role === "tool") return { role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: m.content }] };
@@ -438,7 +559,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
     method: "POST",
     headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
     body: JSON.stringify({ model: model.id, max_tokens: model.maxOutputTokens, temperature: 0.2, system, messages: conversation, ...(toolDefs.length ? { tools: toolDefs.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters })) } : {}), stream: Boolean(onDelta) }),
-    signal: AbortSignal.timeout(90_000),
+    signal: fetchSignal(externalSignal),
   });
   if (!response.ok) throw new Error(`Anthropic HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
   if (onDelta && response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -483,7 +604,7 @@ async function callAnthropic(model: ModelDescriptor, apiKey: string, messages: C
   };
 }
 
-async function callGemini(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
+async function callGemini(model: ModelDescriptor, apiKey: string, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS, onDelta?: (chunk: string) => void | Promise<void>, externalSignal?: AbortSignal): Promise<ProviderResponse> {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   const callNameById = new Map<string, string>();
   for (const m of messages) for (const tc of m.toolCalls || []) callNameById.set(tc.id, tc.name);
@@ -500,7 +621,7 @@ async function callGemini(model: ModelDescriptor, apiKey: string, messages: Chat
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: requestBody,
-    signal: AbortSignal.timeout(90_000),
+    signal: fetchSignal(externalSignal),
   });
   if (!response.ok) throw new Error(`Gemini HTTP ${response.status}: ${(await response.text()).slice(0, 350)}`);
   if (onDelta && response.headers.get("content-type")?.includes("text/event-stream") && response.body) {
@@ -556,23 +677,31 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   try { return JSON.parse(raw); } catch { return { raw }; }
 }
 
-export async function invokeModel(userId: string, projectId: string | null, model: ModelDescriptor, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS = [], onDelta?: (chunk: string) => void | Promise<void>): Promise<ProviderResponse> {
+export async function invokeModel(userId: string, projectId: string | null, model: ModelDescriptor, messages: ChatMessage[], toolDefs: typeof AGENT_TOOL_DEFINITIONS = [], onDelta?: (chunk: string) => void | Promise<void>, signal?: AbortSignal): Promise<ProviderResponse> {
   if (model.provider === "local") {
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content || "";
     return { text: lastUser, toolCalls: [], inputTokens: 0, outputTokens: 0 };
   }
   const apiKey = await resolveApiKey(userId, model.provider);
   if (!apiKey) throw new Error(`${model.provider} API key not configured`);
+  // Atomic budget reservation: concurrent calls serialize here instead of
+  // all passing a stale read of the ledger. Throws a clear budget error
+  // (engine falls back to the next candidate / free local model).
+  const reservation = await reserveUsageBudget(userId, projectId, model, messages);
   let lastError: unknown;
   let failureKind: ProviderErrorKind = "unknown";
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const result = model.provider === "anthropic" ? await callAnthropic(model, apiKey, messages, toolDefs, onDelta)
-        : model.provider === "gemini" ? await callGemini(model, apiKey, messages, toolDefs, onDelta)
-        : await callOpenAICompatible(model, apiKey, messages, toolDefs, onDelta);
+      const result = model.provider === "anthropic" ? await callAnthropic(model, apiKey, messages, toolDefs, onDelta, signal)
+        : model.provider === "gemini" ? await callGemini(model, apiKey, messages, toolDefs, onDelta, signal)
+        : await callOpenAICompatible(model, apiKey, messages, toolDefs, onDelta, signal);
       resetCircuitBreaker(userId, model.id);
       const costCents = estimateCostCents(model, result.inputTokens, result.outputTokens);
-      await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents, status: "success" });
+      const settled = await settleBudgetReservation(reservation.id, { status: "success", costCents, inputTokens: result.inputTokens, outputTokens: result.outputTokens, errorMessage: null });
+      if (!settled) {
+        // Reservation row vanished (should not happen) — record actuals directly.
+        await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents, status: "success" });
+      }
       const [credential] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, model.provider))).limit(1);
       if (credential) await db.update(providerCredentials).set({ spentCents: credential.spentCents + costCents, lastUsedAt: new Date(), lastError: null }).where(eq(providerCredentials.id, credential.id));
       return result;
@@ -584,10 +713,15 @@ export async function invokeModel(userId: string, projectId: string | null, mode
       await db.insert(modelUsageLogs).values({ userId, projectId, provider: model.provider, model: model.id, inputTokens: 0, outputTokens: 0, costCents: 0, status: "error", errorMessage: `[${classified.kind}] ${text}`.slice(0, 400) });
       const [credential] = await db.select().from(providerCredentials).where(and(eq(providerCredentials.userId, userId), eq(providerCredentials.provider, model.provider))).limit(1);
       if (credential) await db.update(providerCredentials).set({ lastError: `[${classified.kind}] ${text}`.slice(0, 300) }).where(eq(providerCredentials.id, credential.id));
-      if (!classified.retryable || attempt === 1) break;
+      if (signal?.aborted || !classified.retryable || attempt === 1) break;
       await new Promise((resolve) => setTimeout(resolve, 750 * (attempt + 1)));
     }
   }
+  // Release the reservation at zero cost: failed calls are never billed.
+  await settleBudgetReservation(reservation.id, {
+    status: "error", costCents: 0, inputTokens: 0, outputTokens: 0,
+    errorMessage: `[${failureKind}] reservation released after provider failure`,
+  });
   recordModelFailure(userId, model.id, isHardProviderFailure(failureKind));
   const failure = new Error(lastError instanceof Error ? lastError.message : "Model provider failed") as Error & { providerErrorKind?: ProviderErrorKind };
   failure.providerErrorKind = failureKind;
