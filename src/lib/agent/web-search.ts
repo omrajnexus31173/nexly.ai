@@ -13,6 +13,9 @@
 // large), result URLs are strictly validated (http/https only, DDG
 // redirects unwrapped), HTML is sanitized before use, and titles/
 // snippets are treated everywhere as UNTRUSTED external data.
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+
 export interface WebSearchResult {
   title: string;
   url: string;
@@ -338,6 +341,55 @@ export function isWikipediaAppropriateQuery(query: string): boolean {
 // are rejected without ever being requested.
 const REDIRECT_ALLOWED_HOST_SUFFIXES = ["duckduckgo.com", "bing.com", "yahoo.com", "mojeek.com", "wikipedia.org", "brave.com"];
 
+function isAllowedProviderHost(hostname: string): boolean {
+  return REDIRECT_ALLOWED_HOST_SUFFIXES.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const version = isIP(ip);
+  if (version === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 169 && b === 254)
+      || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (version === 6) {
+    const lower = ip.toLowerCase();
+    if (lower.startsWith("::ffff:")) {
+      const mapped = lower.slice("::ffff:".length);
+      if (isIP(mapped) === 4) return isPrivateOrReservedIp(mapped);
+    }
+    return lower === "::1" || lower === "::"
+      || lower.startsWith("fc") || lower.startsWith("fd")
+      || lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")
+      || lower.startsWith("ff");
+  }
+  return true;
+}
+
+async function assertHostResolvesToPublicIps(hostname: string, resolveHostIps: (hostname: string) => Promise<string[]>): Promise<void> {
+  let addresses: string[];
+  try {
+    addresses = await resolveHostIps(hostname);
+  } catch {
+    // Fail open on resolver errors only: the hostname allowlist is
+    // the primary SSRF control (only provider-operated hosts are
+    // ever requested), and a broken resolver must not take down
+    // search that the fetch itself would fail or succeed on.
+    return;
+  }
+  if (addresses.some((ip) => isPrivateOrReservedIp(ip))) {
+    throw new Error(`Disallowed private/reserved IP resolution for ${hostname}`);
+  }
+}
+
+async function defaultResolveHostIps(hostname: string): Promise<string[]> {
+  const records = await lookup(hostname, { all: true, verbatim: true });
+  return records.map((record) => record.address);
+}
+
 // Fetches a response and reads its body under BOTH the timeout and a
 // byte cap. The timer stays armed until the body is fully consumed,
 // so a slow-trickle response cannot outlive the deadline. Redirects
@@ -351,6 +403,7 @@ async function fetchCappedText(
   userAgent?: string,
   extraHeaders?: Record<string, string>,
   externalSignal?: AbortSignal,
+  resolveHostIps?: (hostname: string) => Promise<string[]>,
 ): Promise<string> {
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
@@ -360,6 +413,21 @@ async function fetchCappedText(
     if (externalSignal?.aborted) throw new Error("aborted");
     let currentUrl = url;
     for (let hop = 0; hop <= 3; hop += 1) {
+      // Every request (initial and each redirect hop) must target an
+      // allowlisted provider host over https, and — when a resolver
+      // is configured — must not resolve to private/reserved IPs.
+      let requestHost = "";
+      try {
+        const parsedRequest = new URL(currentUrl);
+        requestHost = parsedRequest.hostname;
+        if (parsedRequest.protocol !== "https:" || !isAllowedProviderHost(requestHost)) {
+          throw new Error(`Disallowed request host ${requestHost}`);
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("Disallowed request host")) throw error;
+        throw new Error("Invalid request URL");
+      }
+      if (resolveHostIps) await assertHostResolvesToPublicIps(requestHost, resolveHostIps);
       const response = await fetchFn(currentUrl, {
         signal: controller.signal,
         headers: { "User-Agent": userAgent || USER_AGENT, Accept: accept, ...(extraHeaders || {}) },
@@ -376,7 +444,7 @@ async function fetchCappedText(
         } catch {
           throw new Error("Invalid redirect location");
         }
-        const hostAllowed = REDIRECT_ALLOWED_HOST_SUFFIXES.some((suffix) => next.hostname === suffix || next.hostname.endsWith(`.${suffix}`));
+        const hostAllowed = isAllowedProviderHost(next.hostname);
         if (next.protocol !== "https:" || !hostAllowed) throw new Error(`Disallowed redirect to ${next.hostname}`);
         currentUrl = next.toString();
         continue;
@@ -426,7 +494,7 @@ async function fetchCappedText(
 
 export async function searchWeb(
   rawQuery: string,
-  options: { maxResults?: number; fetchFn?: FetchFn; timeoutMs?: number; maxBytes?: number; braveApiKey?: string; signal?: AbortSignal; overallDeadlineMs?: number } = {},
+  options: { maxResults?: number; fetchFn?: FetchFn; timeoutMs?: number; maxBytes?: number; braveApiKey?: string; signal?: AbortSignal; overallDeadlineMs?: number; resolveHostIps?: (hostname: string) => Promise<string[]> } = {},
 ): Promise<WebSearchOutcome> {
   const query = Array.from(rawQuery.trim().replace(/\s+/g, " ")).slice(0, MAX_QUERY_CHARS).join("").trim();
   if (!query) throw new Error("Search query is required");
@@ -444,6 +512,10 @@ export async function searchWeb(
   // never committed). Skipped entirely when unset. Injected fetchFn
   // (tests) never reads the env, keeping tests deterministic.
   const braveApiKey = options.braveApiKey ?? (options.fetchFn ? undefined : process.env.BRAVE_SEARCH_API_KEY);
+  // DNS-resolution SSRF check uses the real resolver only on the
+  // production fetch path; injected fetchFn tests stay offline
+  // unless they inject their own resolver.
+  const hostResolver = options.resolveHostIps ?? (options.fetchFn ? undefined : defaultResolveHostIps);
   const errors: string[] = [];
   let responded = 0;
   const startedAt = Date.now();
@@ -458,7 +530,7 @@ export async function searchWeb(
     source: label === "DuckDuckGo Lite" ? "duckduckgo-lite" : label === "Bing" ? "bing" : label === "Yahoo" ? "yahoo" : "mojeek",
     label,
     run: async (timeoutMs) => {
-      const text = await fetchCappedText(fetchFn, url, timeoutMs, "text/html", maxBytes, undefined, undefined, signal);
+      const text = await fetchCappedText(fetchFn, url, timeoutMs, "text/html", maxBytes, undefined, undefined, signal, hostResolver);
       assertNotBotChallenge(text);
       return parse(text);
     },
@@ -467,7 +539,7 @@ export async function searchWeb(
     source,
     label,
     run: async (timeoutMs) => {
-      const text = await fetchCappedText(fetchFn, url, timeoutMs, "application/json", maxBytes, userAgent, extraHeaders, signal);
+      const text = await fetchCappedText(fetchFn, url, timeoutMs, "application/json", maxBytes, userAgent, extraHeaders, signal, hostResolver);
       assertNotBotChallenge(text);
       return parse(JSON.parse(text));
     },

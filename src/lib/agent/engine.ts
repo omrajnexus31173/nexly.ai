@@ -85,6 +85,7 @@ export async function runAgentSession(input: {
   let fileMap = Object.fromEntries(files.map((f) => [f.path, f.content]));
   const changedPaths = new Set<string>();
   const searchedUrls = new Set<string>();
+  let webSearchInvoked = false;
   let fallbackFrom: string | undefined;
   const providerFailures: ProviderFailureEntry[] = [];
   let modelLabel = "NEXLY Local Architect";
@@ -247,14 +248,19 @@ export async function runAgentSession(input: {
             const result = await executeAgentTool(project, call.name, call.arguments, signal);
             if (result.changedPaths) result.changedPaths.forEach((p) => changedPaths.add(p));
             await emit({ type: "tool", message: `${call.name}(${JSON.stringify(call.arguments).slice(0, 120)}) → ${result.ok ? "ok" : "error"}`, data: { tool: call.name, ok: result.ok } });
-            if (call.name === "web_search" && result.ok) {
-              try {
-                const parsed = JSON.parse(result.output) as { results?: Array<{ url?: unknown }> };
-                for (const item of parsed.results || []) {
-                  if (typeof item.url === "string") searchedUrls.add(item.url);
+            if (call.name === "web_search") {
+              // Tracked even when the search returned nothing/fails:
+              // with zero verified URLs, every answer URL is unverified.
+              webSearchInvoked = true;
+              if (result.ok) {
+                try {
+                  const parsed = JSON.parse(result.output) as { results?: Array<{ url?: unknown }> };
+                  for (const item of parsed.results || []) {
+                    if (typeof item.url === "string") searchedUrls.add(item.url);
+                  }
+                } catch {
+                  // Non-JSON tool output: no URLs to collect for citation checking.
                 }
-              } catch {
-                // Non-JSON tool output: no URLs to collect for citation checking.
               }
             }
             messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: result.output.slice(0, 16_000) });
@@ -312,7 +318,7 @@ export async function runAgentSession(input: {
     // URLs the search actually returned (or URLs in the user's own
     // prompt). Anything else is kept in the text but flagged inline
     // as unverified, so a fabricated citation cannot pass silently.
-    if (searchedUrls.size && responseText) {
+    if (webSearchInvoked && responseText) {
       const allowed = new Set<string>([
         ...[...searchedUrls].map(canonicalUrlForComparison),
         ...extractUrlsFromText(prompt).map(canonicalUrlForComparison),
