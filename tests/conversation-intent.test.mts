@@ -105,6 +105,13 @@ describe("conversational intent classifier", () => {
     ["What is the capital of France?", "casual"],
     ["Tell me a joke", "casual"],
     ["Explain recursion to me", "casual"],
+    ["today there is a special day", "casual"],
+    ["i'm feeling bored today", "casual"],
+    ["nice weather today", "casual"],
+    ["do it now", null],
+    ["continue", null],
+    ["the header is broken", null],
+    ["Redesign the whole landing page", null],
     ["List the files in this project", null],
     ["Show me src/App.tsx", null],
     ["Summarize this project", null],
@@ -239,6 +246,37 @@ describe("engine conversational handling (mocked fetch)", { skip: dbOk ? false :
       assert.match(errorEvents[0].message, /External providers failed — this answer was produced by NEXLY Local Architect instead:/);
       assert.ok(!/Local Architect failed/.test(errorEvents[0].message));
       assert.equal(result.changedPaths.length, 0);
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("casual statement in CHAT mode is answered without tools (no inspection framing, no read_file)", async () => {
+    const fx = await freshProject("casualstmt");
+    requests.length = 0;
+    scenario = (req) => providerText(req, "It sure is! What's special about today for you?");
+    try {
+      const { result, events } = await runChat(fx, "chat", "today there is a special day");
+      assert.equal(result.message, "It sure is! What's special about today for you?");
+      assert.ok(requests.every((r) => !requestHasTools(r)), "no tools offered for a casual statement");
+      assert.ok(!events.some((e) => e.type === "tool"), "no read_file/inspection tool call");
+      assert.ok(!JSON.stringify(requests[0].body).includes("Current file list"), "no inspection-task framing");
+    } finally { await cleanup(fx.userId); }
+  });
+
+  it("CHAT project questions use conditional-inspection framing, not blanket inspection", async () => {
+    const fx = await freshProject("chatframe");
+    requests.length = 0;
+    let calls = 0;
+    scenario = (req) => {
+      calls += 1;
+      return calls === 1 ? providerToolCall(req, "list_files", {}) : providerText(req, "You currently have 1 file.");
+    };
+    try {
+      const { events } = await runChat(fx, "chat", "List the files in this project", "openai");
+      assert.ok(requestHasTools(requests[0]), "tools still offered for project questions");
+      const flat = JSON.stringify(requests[0].body);
+      assert.ok(flat.includes("Inspect project files only if they ask about this project"), "conditional-inspection guidance present");
+      assert.ok(!flat.includes("Inspect files and answer without editing"), "old blanket-inspection framing removed");
+      assert.ok(events.some((e) => e.type === "tool" && e.message.includes("list_files")), "inspection still executes when asked");
     } finally { await cleanup(fx.userId); }
   });
 });
