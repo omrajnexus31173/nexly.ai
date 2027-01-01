@@ -22,7 +22,7 @@ export interface ConversationalIntent {
 // Project/development references: presence means the user is asking
 // about the project or requesting work — never treat as casual chat.
 const PROJECT_SIGNAL =
-  /\b(project|this app|the app|my app|website|web ?app|webpage|page|file|files|codebase|component|bug|error|issue|feature|button|screen|database|login|header|menu|footer|sidebar|css|tsx|jsx|typescript|javascript|react|api|function|module|route|build|deploy|refactor|implement|create|add|fix|change|update|edit|modify|remove|delete|rename|generate|develop|design|inspect|list the|show me|read (?:the|my|this)|summarize this)\b/;
+  /\b(project|this app|the app|my app|website|web ?app|webpage|page|file|files|codebase|component|bug|error|issue|feature|button|screen|database|login|header|menu|footer|sidebar|css|tsx|jsx|typescript|javascript|react|api|function|module|route|build|deploy|refactor|implement|create|add|fix|change|update|edit|modify|remove|delete|rename|generate|develop|design|redesign|restyle|revamp|tweak|broken|broke|inspect|list the|show me|read (?:the|my|this)|summarize this)\b/;
 
 // Possessive/project-relative references also block casual treatment.
 const PROJECT_RELATIVE_SIGNAL = /\b(my|this|the|our) (project|app|website|code|file|page|site)\b/;
@@ -30,7 +30,12 @@ const PROJECT_RELATIVE_SIGNAL = /\b(my|this|the|our) (project|app|website|code|f
 const GREETING_START = /^(hi|hello|hey|hiya|yo|namaste|good morning|good afternoon|good evening|greetings)\b/;
 const FAREWELL = /^(bye|goodbye|see you|see ya|later|gtg|cya)\b/;
 const THANKS = /\b(thank you|thanks|thx|thank u)\b/;
-const PRAISE_ONLY = /^(great|awesome|perfect|nice|well done|good job|lovely|wonderful|amazing|brilliant)\b/;
+// Whole-message praise only ("great!", "well done") — remarks with
+// their own content ("nice weather today") are casual statements.
+const PRAISE_ONLY = /^(great|awesome|perfect|nice work|well done|good job|lovely|wonderful|amazing|brilliant|nice)[!.]*$/;
+// Bare affirmations/continuations refer to the previous task turn;
+// they must keep the normal context-aware flow, never casual chat.
+const FOLLOWUP_START = /^(yes|yeah|yep|sure|ok|okay|alright|fine|go ahead|continue|do it|please do|and|then|now)\b/;
 const WELLBEING = /\bhow are you\b|\bhow('s| is) it going\b|\bhow do you feel\b|\bhow('s| is) your day\b/;
 const CAPABILITY = /\bwho are you\b|\bwhat are you\b|\bwhat can you do\b|\bwhat do you do\b|\byour name\b|\bhelp me understand what you\b/;
 const QUESTION_FORM = /\?\s*$|^(what|why|how|when|where|who|which|can|could|do|does|is|are|will|would|tell me|give me|explain|describe)\b/;
@@ -51,7 +56,12 @@ export function classifyConversationalIntent(prompt: string): ConversationalInte
   if (WELLBEING.test(text)) return { category: "wellbeing" };
   if (CAPABILITY.test(text)) return { category: "capability" };
   if (PRAISE_ONLY.test(text) && short) return { category: "thanks" };
+  if (FOLLOWUP_START.test(text)) return null;
   if (QUESTION_FORM.test(text)) return { category: "casual" };
+  // Casual statements/remarks with no project signal ("today there
+  // is a special day", "i'm feeling bored today") are conversation,
+  // not work requests — answer them directly like other small talk.
+  if (words.length >= 3 && words.length <= 12) return { category: "casual" };
   return null;
 }
 
@@ -71,6 +81,6 @@ export function conversationalLocalResponse(category: ConversationalCategory): s
     case "capability":
       return "I'm NEXLY, an AI assistant — I can chat and answer questions, and I can also help build and edit web apps right here in this workspace. What would you like to do?";
     case "casual":
-      return "Good question! Happy to answer it here. And if there's something you'd like to build or change in this project, just tell me and I'll jump in.";
+      return "Good question! Happy to answer it here — what else is on your mind?";
   }
 }

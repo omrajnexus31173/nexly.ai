@@ -25,7 +25,7 @@ function buildSystemPrompt(project: typeof projects.$inferSelect, instructions: 
 You are NEXLY's software engineering agent working on "${project.name}" (${project.stack} stack).
 Operating mode: ${mode.toUpperCase()}.
 ${mode === "plan" ? "Do NOT modify files. Inspect project files as needed and produce a concise architecture roadmap." : ""}
-${mode === "chat" ? "Read-only mode. You may use get_project_context, list_files, read_file, and search_files. Do NOT modify files." : ""}
+${mode === "chat" ? "Read-only mode. You may use get_project_context, list_files, read_file, and search_files. Do NOT modify files. Answer greetings, thanks, casual remarks, and general questions directly without tool calls; use inspection tools only when the user asks about this project, its files, or its contents." : ""}
 ${mode === "build" ? "Inspect existing files first. Preserve existing functionality. Use read_file/list_files before create_file/edit_file. Execute run_build at the end and report verified status only." : ""}
 Keep generated code self-contained for browser preview: approved dependencies are react, react-dom, lucide-react. Do not invent test or deployment results.
 `;
@@ -106,7 +106,7 @@ export async function runAgentSession(input: {
   // routed through the project-inspection task framing below.
   if (conversationalIntent) {
     const converseMessages: ChatMessage[] = [
-      { role: "system", content: "You are NEXLY, a friendly AI assistant. The user is making casual conversation rather than requesting project work right now. Reply naturally and concisely to what they said. Do not mention project files, inspections, or internal details they did not ask about. If they ask a general question, answer it directly. Keep the reply warm and brief unless more detail is genuinely needed." },
+      { role: "system", content: "You are NEXLY, a friendly AI assistant. The user is making casual conversation rather than requesting project work right now. Reply naturally and concisely to what they said. Do not mention project files, inspections, or internal details they did not ask about. Do not turn casual conversation into a project task, and do not propose building or changing anything unless the user asks for it. If they ask a general question, answer it directly. Keep the reply warm and brief unless more detail is genuinely needed." },
       { role: "user", content: prompt },
     ];
     for (const candidate of candidates) {
@@ -198,7 +198,7 @@ export async function runAgentSession(input: {
   } else {
     const messages: ChatMessage[] = [
       { role: "system", content: buildSystemPrompt(project, activeInstructions, mode) },
-      { role: "user", content: `Task: ${prompt}\n\nCurrent file list: ${Object.keys(fileMap).join(", ")}\n${mode === "plan" ? "Inspect files and respond with an architecture plan. Do not edit files." : mode === "chat" ? "Inspect files and answer without editing." : "Inspect relevant files first, then make targeted edits with tools and run_build."}` },
+      { role: "user", content: `Task: ${prompt}\n\nCurrent file list: ${Object.keys(fileMap).join(", ")}\n${mode === "plan" ? "Inspect files and respond with an architecture plan. Do not edit files." : mode === "chat" ? "Answer the user's message directly. Inspect project files only if they ask about this project or its files. Do not edit files." : "Inspect relevant files first, then make targeted edits with tools and run_build."}` },
     ];
     let completed = false;
     for (const candidate of candidates) {
