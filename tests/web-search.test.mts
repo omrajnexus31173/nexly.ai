@@ -70,6 +70,13 @@ const LITE_FIXTURE = `<html><body><table>
 <tr><td valign="top"><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fomrajsinh-ravalji&amp;rut=xyz" class='result-link'>Duplicate entry</a></td></tr>
 </table></body></html>`;
 
+// Bing fixture: first result hides the real URL in a /ck/a redirect
+// (base64 in the u param, as Bing emits), second is direct, third is junk.
+const BING_REAL_URL = "https://example.com/real-page";
+const BING_FIXTURE = `<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1${Buffer.from(BING_REAL_URL).toString("base64")}&amp;p=abc123">Bing Title</a></h2><div class="b_caption"><p>Bing snippet here</p></div></li>
+<li class="b_algo"><h2><a href="https://example.org/direct">Direct Title</a></h2><div class="b_caption"><p>Direct snippet</p></div></li>
+<li class="b_algo"><h2><a href="javascript:alert(1)">Evil Title</a></h2><p>bad snippet</p></li>`;
+
 const ENV_KEYS = ["OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"] as const;
 before(async () => {
   if (!dbOk) return;
@@ -231,6 +238,88 @@ describe("searchWeb (mocked fetchFn)", () => {
       }),
       /Timed out/,
     );
+  });
+});
+
+describe("additional backend parsers", () => {
+  it("Bing: decodes /ck/a redirect URLs, keeps direct links, drops javascript:", () => {
+    const results = webSearch.parseBingHtml(BING_FIXTURE);
+    assert.equal(results.length, 2);
+    assert.equal(results[0].url, BING_REAL_URL);
+    assert.equal(results[0].title, "Bing Title");
+    assert.match(results[0].snippet, /Bing snippet/);
+    assert.equal(results[1].url, "https://example.org/direct");
+  });
+
+  it("Yahoo: parses h3 results and skips Yahoo-internal (scout) links", () => {
+    const html = `<div class="dd"><h3 class="title"><a href="https://example.com/y">Yahoo Title</a></h3><div class="compText"><p>Yahoo snippet</p></div></div>
+<h3><a href="https://search.yahoo.com/scout/chat?q=x">Scout internal</a></h3><p>skip me</p>`;
+    const results = webSearch.parseYahooHtml(html);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].url, "https://example.com/y");
+    assert.match(results[0].snippet, /Yahoo snippet/);
+  });
+
+  it("Mojeek: parses h2 result links with following-paragraph snippets", () => {
+    const html = `<li><h2><a class="ob" href="https://example.com/m">Mojeek Title</a></h2><p class="s">Mojeek snippet</p></li>`;
+    const results = webSearch.parseMojeekHtml(html);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].url, "https://example.com/m");
+    assert.match(results[0].snippet, /Mojeek snippet/);
+  });
+});
+
+describe("search backend fallback chain (production 403 scenario)", () => {
+  it("falls through DuckDuckGo HTTP 403s to Bing and returns its results", async () => {
+    const urls: string[] = [];
+    const outcome = await webSearch.searchWeb("OMRAJSINH RAVALJI", {
+      fetchFn: async (url) => {
+        urls.push(url);
+        if (url.includes("lite.duckduckgo.com")) return new Response("blocked", { status: 403 });
+        if (url.includes("api.duckduckgo.com")) return new Response("blocked", { status: 403 });
+        if (url.includes("bing.com")) return new Response(BING_FIXTURE, { status: 200 });
+        throw new Error(`unexpected backend: ${url}`);
+      },
+    });
+    assert.equal(outcome.source, "bing");
+    assert.equal(outcome.results[0].url, BING_REAL_URL);
+    assert.ok(urls[0].includes("lite.duckduckgo.com"), "DuckDuckGo tried first");
+    assert.ok(!urls.some((u) => u.includes("api.search.brave.com")), "Brave skipped without a key");
+  });
+
+  it("reaches Wikipedia when every web engine fails, ordered by search index", async () => {
+    const outcome = await webSearch.searchWeb("India", {
+      fetchFn: async (url) => {
+        if (url.includes("wikipedia.org")) return jsonRes({
+          query: { pages: [
+            { pageid: 2, title: "Second Page", index: 2, extract: "Second extract text.", fullurl: "https://en.wikipedia.org/wiki/Second_Page" },
+            { pageid: 1, title: "First Page", index: 1, extract: "First extract text.", fullurl: "https://en.wikipedia.org/wiki/First_Page" },
+          ] },
+        });
+        if (url.includes("duckduckgo.com") || url.includes("yahoo.com")) return new Response("blocked", { status: 403 });
+        throw new Error("backend down");
+      },
+    });
+    assert.equal(outcome.source, "wikipedia");
+    assert.deepEqual(outcome.results.map((r) => r.title), ["First Page", "Second Page"]);
+    assert.equal(outcome.results[0].url, "https://en.wikipedia.org/wiki/First_Page");
+    assert.match(outcome.results[0].snippet, /First extract/);
+  });
+
+  it("uses Brave only when a key is supplied, sending the subscription-token header", async () => {
+    let token: string | undefined;
+    const outcome = await webSearch.searchWeb("anything", {
+      braveApiKey: "test-key",
+      fetchFn: async (url, init) => {
+        assert.ok(url.includes("api.search.brave.com"), "Brave attempted first when key present");
+        token = init?.headers?.["X-Subscription-Token"];
+        return jsonRes({ web: { results: [{ title: "Brave Title", url: "https://example.com/b", description: "Brave snippet" }] } });
+      },
+    });
+    assert.equal(token, "test-key");
+    assert.equal(outcome.source, "brave");
+    assert.equal(outcome.results[0].url, "https://example.com/b");
+    assert.match(outcome.results[0].snippet, /Brave snippet/);
   });
 });
 
