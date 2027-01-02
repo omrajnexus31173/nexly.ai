@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createFounderPhotoResolver, isPublicIp, validatePublicHttpsUrl } from "../src/lib/founder.ts";
 
@@ -133,40 +134,38 @@ test("official NEXLY origin founder.jpg is used when present (and png as next ca
 // ---------- GitHub-verified source (never name-of-handle alone) ----------
 
 const AVATAR = "https://avatars.githubusercontent.com/u/322355549?v=4";
-function githubFetch(opts: { name: string; repos: unknown[] }) {
+function githubFetch(opts: { name: string; avatar?: string; id?: number; ownsRepo?: boolean; profileStatus?: number }) {
   return makeFetch((url) => {
-    if (url.startsWith("https://api.github.com/users/omrajnexus31173/repos")) return found(opts.repos);
-    if (url.startsWith("https://api.github.com/users/")) return found({ name: opts.name, avatar_url: AVATAR });
-    if (url.startsWith("https://avatars.githubusercontent.com/")) return img("image/png", PNG);
+    if (url.startsWith("https://api.github.com/repos/")) {
+      return opts.ownsRepo === false
+        ? new Response("no", { status: 404 })
+        : found({ name: "nexly.ai", owner: { login: "omrajnexus31173" } });
+    }
+    if (url.startsWith("https://api.github.com/users/")) {
+      if (opts.profileStatus && opts.profileStatus !== 200) return new Response("rate limited", { status: opts.profileStatus });
+      return found({ name: opts.name, id: opts.id ?? 322355549, avatar_url: opts.avatar ?? AVATAR });
+    }
     return new Response("no", { status: 404 });
   });
 }
 const OFFLINE_ENV = { NEXT_PUBLIC_APP_URL: "https://off.example" };
 
 test("GitHub avatar accepted only when display name matches founder AND account owns nexly.ai repo", async () => {
-  const { fetchFn } = githubFetch({
-    name: "OMRAJSINH S RAVALJI",
-    repos: [{ name: "nexly.ai", owner: { login: "omrajnexus31173" } }],
-  });
+  const { fetchFn, calls } = githubFetch({ name: "OMRAJSINH S RAVALJI" });
   const resolver = createFounderPhotoResolver({ fetchFn, lookupFn: publicLookup, env: { ...OFFLINE_ENV } });
   assert.equal(await resolver.resolvePhotoUrl(), AVATAR);
+  assert.ok(!calls.some((c) => c.startsWith("https://avatars.githubusercontent.com/")), "server never fetches avatar bytes — browser loads the pinned public CDN URL directly");
 });
 
 test("wrong-person guard: GitHub avatar rejected when display name is someone else (avatar never fetched)", async () => {
-  const { fetchFn, calls } = githubFetch({
-    name: "Jane Doe",
-    repos: [{ name: "nexly.ai", owner: { login: "omrajnexus31173" } }],
-  });
+  const { fetchFn, calls } = githubFetch({ name: "Jane Doe" });
   const resolver = createFounderPhotoResolver({ fetchFn, lookupFn: publicLookup, env: { ...OFFLINE_ENV } });
   assert.equal(await resolver.resolvePhotoUrl(), null);
   assert.ok(!calls.some((c) => c.startsWith("https://avatars.githubusercontent.com/")), "avatar of unverified person never fetched");
 });
 
 test("wrong-person guard: GitHub avatar rejected when account does not own the nexly.ai repo", async () => {
-  const { fetchFn, calls } = githubFetch({
-    name: "OMRAJSINH S RAVALJI",
-    repos: [{ name: "some-other-app", owner: { login: "omrajnexus31173" } }],
-  });
+  const { fetchFn, calls } = githubFetch({ name: "OMRAJSINH S RAVALJI", ownsRepo: false });
   const resolver = createFounderPhotoResolver({ fetchFn, lookupFn: publicLookup, env: { ...OFFLINE_ENV } });
   assert.equal(await resolver.resolvePhotoUrl(), null);
   assert.ok(!calls.some((c) => c.startsWith("https://avatars.githubusercontent.com/")));
@@ -214,4 +213,85 @@ test("successful resolution is cached for an hour", async () => {
   const afterFirst = calls.length;
   assert.equal(await resolver.resolvePhotoUrl(), "https://cdn.example.com/a.jpg");
   assert.equal(calls.length, afterFirst, "success cached — no refetch within TTL");
+});
+
+// ---------- Phase 12: browser-direct pinned avatar + resilience ----------
+
+test("pin validation: avatar URL for a DIFFERENT user id is rejected", async () => {
+  const { fetchFn } = githubFetch({ name: "OMRAJSINH S RAVALJI", avatar: "https://avatars.githubusercontent.com/u/999999999?v=4" });
+  const resolver = createFounderPhotoResolver({ fetchFn, lookupFn: publicLookup, env: { ...OFFLINE_ENV } });
+  assert.equal(await resolver.resolvePhotoUrl(), null);
+});
+
+test("pin validation: avatar URL on a spoofed host is rejected without fetching it", async () => {
+  const { fetchFn, calls } = githubFetch({ name: "OMRAJSINH S RAVALJI", avatar: "https://evil.example.com/u/322355549?v=4" });
+  const resolver = createFounderPhotoResolver({ fetchFn, lookupFn: publicLookup, env: { ...OFFLINE_ENV } });
+  assert.equal(await resolver.resolvePhotoUrl(), null);
+  assert.ok(!calls.some((c) => c.includes("evil.example.com")), "spoofed host never fetched");
+});
+
+test("GitHub API rate-limited (403) → graceful null fallback, no invented URL", async () => {
+  const { fetchFn } = githubFetch({ name: "OMRAJSINH S RAVALJI", profileStatus: 403 });
+  const resolver = createFounderPhotoResolver({ fetchFn, lookupFn: publicLookup, env: { ...OFFLINE_ENV } });
+  assert.equal(await resolver.resolvePhotoUrl(), null);
+});
+
+test("GITHUB_TOKEN is sent as Bearer to the GitHub API when configured", async () => {
+  const seen: Array<Record<string, string> | undefined> = [];
+  const fetchFn = (async (input: unknown, init?: { headers?: Record<string, string> }) => {
+    seen.push(init?.headers);
+    const url = String(input);
+    if (url.startsWith("https://api.github.com/repos/")) return found({ name: "nexly.ai", owner: { login: "omrajnexus31173" } });
+    if (url.startsWith("https://api.github.com/users/")) return found({ name: "OMRAJSINH S RAVALJI", id: 322355549, avatar_url: AVATAR });
+    return new Response("no", { status: 404 });
+  }) as typeof fetch;
+  const resolver = createFounderPhotoResolver({
+    fetchFn, lookupFn: publicLookup,
+    env: { ...OFFLINE_ENV, GITHUB_TOKEN: "test-token-123" },
+  });
+  assert.equal(await resolver.resolvePhotoUrl(), AVATAR);
+  assert.ok(seen.some((h) => h?.authorization === "Bearer test-token-123"), "API calls carry the token");
+});
+
+test("verified GitHub result caches 24h — survives overall-cache expiry without re-hitting the API", async () => {
+  let now = 9_000_000;
+  const { fetchFn, calls } = githubFetch({ name: "OMRAJSINH S RAVALJI" });
+  const resolver = createFounderPhotoResolver({ fetchFn, lookupFn: publicLookup, now: () => now, env: { ...OFFLINE_ENV } });
+  assert.equal(await resolver.resolvePhotoUrl(), AVATAR);
+  const apiCalls = () => calls.filter((c) => c.startsWith("https://api.github.com/")).length;
+  assert.equal(apiCalls(), 2);
+  now += 2 * 60 * 60 * 1000; // past the 1h overall cache, inside the 24h GitHub verification cache
+  assert.equal(await resolver.resolvePhotoUrl(), AVATAR);
+  assert.equal(apiCalls(), 2, "no new GitHub API calls within the 24h verification cache");
+});
+
+test("photoSource labels identify the winning stage (env / sources / official / github)", async () => {
+  const envResolver = createFounderPhotoResolver({
+    fetchFn: makeFetch(() => img()).fetchFn, lookupFn: publicLookup,
+    env: { NEXLY_FOUNDER_PHOTO_URL: "https://cdn.example.com/me.jpg" },
+  });
+  assert.deepEqual(await envResolver.resolveProfilePhoto(), { photoUrl: "https://cdn.example.com/me.jpg", source: "env" });
+
+  const srcResolver = createFounderPhotoResolver({
+    fetchFn: makeFetch(() => img()).fetchFn, lookupFn: publicLookup,
+    env: { NEXLY_FOUNDER_PHOTO_SOURCES: "https://cdn.example.com/a.jpg" },
+  });
+  assert.deepEqual(await srcResolver.resolveProfilePhoto(), { photoUrl: "https://cdn.example.com/a.jpg", source: "sources" });
+
+  const offResolver = createFounderPhotoResolver({
+    fetchFn: makeFetch((url) => url.endsWith("/images/founder.jpg") ? img() : new Response("no", { status: 404 })).fetchFn,
+    lookupFn: publicLookup, env: { NEXT_PUBLIC_APP_URL: "https://nexlyai.vercel.app" },
+  });
+  assert.equal((await offResolver.resolveProfilePhoto()).source, "official");
+
+  const ghResolver = createFounderPhotoResolver({
+    fetchFn: githubFetch({ name: "OMRAJSINH S RAVALJI" }).fetchFn, lookupFn: publicLookup, env: { ...OFFLINE_ENV },
+  });
+  assert.deepEqual(await ghResolver.resolveProfilePhoto(), { photoUrl: AVATAR, source: "github" });
+});
+
+test("frontend founder card falls back to initials if the photo fails to load (onError)", () => {
+  const src = readFileSync(new URL("../src/components/WorkspaceClient.tsx", import.meta.url), "utf8");
+  assert.match(src, /onError=\{\(\) => setFounderPhotoBroken\(true\)\}/);
+  assert.match(src, /founderProfile\.photoUrl && !founderPhotoBroken/);
 });

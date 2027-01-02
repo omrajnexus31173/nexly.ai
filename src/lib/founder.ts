@@ -35,6 +35,8 @@ export interface FounderProfile {
   role: string;
   photoUrl: string | null;
   linkedinUrl: string | null;
+  /** Which resolution stage produced photoUrl (diagnostics): env | sources | official | github | null. */
+  photoSource?: string | null;
 }
 
 function httpsUrlOrNull(value: string | undefined, allowRootPath = false): string | null {
@@ -265,7 +267,13 @@ export function founderIdentityPrompt(profile: FounderProfile = getFounderProfil
  *  4. The founder's GitHub profile avatar — ONLY when two independent
  *     identity checks pass: the profile display name contains both
  *     founder name tokens, AND the account owns the `nexly.ai`
- *     repository. Handle similarity alone is never sufficient.
+ *     repository. Handle similarity alone is never sufficient. The
+ *     returned URL is pinned to avatars.githubusercontent.com/u/<id>
+ *     for the exact numeric id in the verified API response, and is
+ *     loaded DIRECTLY by the browser (public GitHub CDN) — the server
+ *     deliberately does not fetch the avatar bytes: that hop added
+ *     production failure modes (egress/DNS/timeout/size gates) without
+ *     adding identity assurance beyond the pin validation.
  *
  * LinkedIn is deliberately link-only: profile images are never fetched
  * or scraped (authentication walls and platform restrictions are not
@@ -293,6 +301,28 @@ const PHOTO_FAIL_TTL_MS = 5 * 60 * 1000;
 const PHOTO_FETCH_TIMEOUT_MS = 3000;
 const MAX_PHOTO_BYTES = 2_000_000;
 const MAX_REDIRECTS = 3;
+const GITHUB_VERIFIED_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Structured stage logging for the photo pipeline (no secrets, no private data). */
+function logPhotoStage(stage: string, reason: string, extra = ""): void {
+  console.warn(`[founder-photo] stage=${stage} reason=${reason}${extra ? ` ${extra}` : ""}`);
+}
+
+/**
+ * Pin-validate a GitHub avatar URL against the verified profile: HTTPS,
+ * exact avatars.githubusercontent.com host, path /u/<id> where <id> is
+ * the numeric id from the same authenticated-by-response API payload.
+ * Anything else (other hosts, other users) is rejected.
+ */
+function pinnedGithubAvatarUrl(avatarUrl: unknown, profileId: unknown): string | null {
+  if (typeof avatarUrl !== "string" || typeof profileId !== "number" || !Number.isInteger(profileId) || profileId <= 0) return null;
+  let url: URL;
+  try { url = new URL(avatarUrl); } catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password) return null;
+  if (url.hostname.toLowerCase() !== "avatars.githubusercontent.com") return null;
+  if (url.pathname !== `/u/${profileId}`) return null;
+  return url.toString();
+}
 
 async function defaultLookup(hostname: string): Promise<string[]> {
   const records = await dnsLookup(hostname, { all: true });
@@ -417,31 +447,52 @@ async function readHeadBytes(res: Response, wanted: number): Promise<Uint8Array>
 /**
  * GitHub avatar with identity verification: the profile display name
  * must contain both founder name tokens AND the account must own the
- * NEXLY AI repository. The handle itself is never treated as proof.
+ * NEXLY AI repository (checked via the direct repo endpoint — no
+ * pagination blind spots). The handle itself is never treated as
+ * proof. On success the avatar URL is returned pinned to the verified
+ * profile id (see pinnedGithubAvatarUrl) for the browser to load
+ * directly from GitHub's public CDN; verified results cache for 24h
+ * per resolver instance. An optional GITHUB_TOKEN env var lifts the
+ * unauthenticated shared-IP rate limits that otherwise make
+ * api.github.com unreliable from cloud egress addresses.
  */
-async function githubFounderAvatarUrl(login: string, deps: Required<Pick<FounderPhotoDeps, "fetchFn" | "lookupFn">>): Promise<string | null> {
-  if (!/^[A-Za-z0-9-]+$/.test(login)) return null;
-  const headers = { accept: "application/vnd.github+json", "user-agent": "NEXLY-FounderPhoto/1.0" };
+interface GithubVerifiedCache { photoUrl: string; expiresAt: number }
+
+async function githubFounderAvatarUrl(
+  login: string,
+  deps: Required<Pick<FounderPhotoDeps, "fetchFn" | "lookupFn">>,
+  env: Record<string, string | undefined>,
+  verifiedCache: { current: GithubVerifiedCache | null },
+  now: () => number,
+): Promise<string | null> {
+  if (verifiedCache.current && now() < verifiedCache.current.expiresAt) return verifiedCache.current.photoUrl;
+  if (!/^[A-Za-z0-9-]+$/.test(login)) { logPhotoStage("github", "invalid-login"); return null; }
+  const headers: Record<string, string> = { accept: "application/vnd.github+json", "user-agent": "NEXLY-FounderPhoto/1.0" };
+  const token = String(env.GITHUB_TOKEN || "").trim();
+  if (token) headers.authorization = `Bearer ${token}`;
   const timeout = () => AbortSignal.timeout(PHOTO_FETCH_TIMEOUT_MS);
-  let profile: { name?: unknown; avatar_url?: unknown } | null = null;
+  let profile: { name?: unknown; avatar_url?: unknown; id?: unknown } | null = null;
   try {
     const res = await deps.fetchFn(`https://api.github.com/users/${encodeURIComponent(login)}`, { headers, signal: timeout() });
-    if (res.status !== 200) return null;
-    profile = await res.json() as { name?: unknown; avatar_url?: unknown };
-  } catch { return null; }
+    if (res.status !== 200) {
+      logPhotoStage("github-profile", `http-${res.status}`, `ratelimit-remaining=${res.headers.get("x-ratelimit-remaining") ?? "?"}`);
+      return null;
+    }
+    profile = await res.json() as { name?: unknown; avatar_url?: unknown; id?: unknown };
+  } catch { logPhotoStage("github-profile", "fetch-error"); return null; }
   const nameTokens = String(profile?.name || "").toLowerCase().split(/[^a-z]+/).filter(Boolean);
-  if (!nameTokens.includes("omrajsinh") || !nameTokens.includes("ravalji")) return null;
-  const avatar = typeof profile?.avatar_url === "string" ? profile.avatar_url : "";
-  if (!avatar) return null;
-  let ownsRepo = false;
+  if (!nameTokens.includes("omrajsinh") || !nameTokens.includes("ravalji")) { logPhotoStage("github-profile", "name-mismatch"); return null; }
+  const pinned = pinnedGithubAvatarUrl(profile?.avatar_url, profile?.id);
+  if (!pinned) { logPhotoStage("github-profile", "avatar-url-unpinned"); return null; }
   try {
-    const res = await deps.fetchFn(`https://api.github.com/users/${encodeURIComponent(login)}/repos?per_page=100&type=owner`, { headers, signal: timeout() });
-    if (res.status !== 200) return null;
-    const repos = await res.json() as Array<{ name?: string; owner?: { login?: string } }>;
-    ownsRepo = Array.isArray(repos) && repos.some((r) => r?.name === "nexly.ai" && String(r?.owner?.login || "").toLowerCase() === login.toLowerCase());
-  } catch { return null; }
-  if (!ownsRepo) return null;
-  return (await fetchLooksLikeImage(avatar, deps)) ? avatar : null;
+    const res = await deps.fetchFn(`https://api.github.com/repos/${encodeURIComponent(login)}/nexly.ai`, { headers, signal: timeout() });
+    if (res.status !== 200) { logPhotoStage("github-repo", `http-${res.status}`); return null; }
+    const repo = await res.json() as { owner?: { login?: string } };
+    if (String(repo?.owner?.login || "").toLowerCase() !== login.toLowerCase()) { logPhotoStage("github-repo", "owner-mismatch"); return null; }
+  } catch { logPhotoStage("github-repo", "fetch-error"); return null; }
+  verifiedCache.current = { photoUrl: pinned, expiresAt: now() + GITHUB_VERIFIED_TTL_MS };
+  logPhotoStage("github", "verified", `login=${login}`);
+  return pinned;
 }
 
 function officialFounderOrigin(env: Record<string, string | undefined>): string | null {
@@ -454,6 +505,8 @@ function officialFounderOrigin(env: Record<string, string | undefined>): string 
 
 export interface FounderPhotoResolver {
   resolvePhotoUrl(): Promise<string | null>;
+  /** Like resolvePhotoUrl, plus which stage produced the URL (diagnostics). */
+  resolveProfilePhoto(): Promise<{ photoUrl: string | null; source: string | null }>;
 }
 
 /**
@@ -465,42 +518,54 @@ export function createFounderPhotoResolver(deps: FounderPhotoDeps = {}): Founder
   const fetchFn = deps.fetchFn ?? fetch;
   const lookupFn = deps.lookupFn ?? defaultLookup;
   const now = deps.now ?? Date.now;
-  let cache: { photoUrl: string | null; expiresAt: number } | null = null;
-  let inflight: Promise<string | null> | null = null;
+  let cache: { photoUrl: string | null; source: string | null; expiresAt: number } | null = null;
+  let inflight: Promise<{ photoUrl: string | null; source: string | null }> | null = null;
+  const githubVerifiedCache: { current: GithubVerifiedCache | null } = { current: null };
 
-  async function resolveAuto(env: Record<string, string | undefined>): Promise<string | null> {
-    if (String(env.NEXLY_FOUNDER_PHOTO_AUTO || "").trim().toLowerCase() === "false") return null;
+  async function resolveAuto(env: Record<string, string | undefined>): Promise<{ photoUrl: string | null; source: string | null }> {
+    if (String(env.NEXLY_FOUNDER_PHOTO_AUTO || "").trim().toLowerCase() === "false") {
+      logPhotoStage("auto", "disabled-by-env");
+      return { photoUrl: null, source: null };
+    }
     const io = { fetchFn, lookupFn };
     const sources = String(env.NEXLY_FOUNDER_PHOTO_SOURCES || "").split(",").map((s) => s.trim()).filter(Boolean);
     for (const source of sources) {
-      if (await fetchLooksLikeImage(source, io)) return source;
+      if (await fetchLooksLikeImage(source, io)) return { photoUrl: source, source: "sources" };
+      logPhotoStage("sources", "not-verified-image");
     }
     const origin = officialFounderOrigin(env);
     if (origin) {
       for (const path of ["/images/founder.jpg", "/images/founder.png"]) {
         const candidate = `${origin}${path}`;
-        if (await fetchLooksLikeImage(candidate, io)) return candidate;
+        if (await fetchLooksLikeImage(candidate, io)) return { photoUrl: candidate, source: "official" };
       }
+      logPhotoStage("official", "not-found");
     }
     const login = String(env.NEXLY_FOUNDER_GITHUB_LOGIN || "omrajnexus31173").trim();
-    return githubFounderAvatarUrl(login, io);
+    const photoUrl = await githubFounderAvatarUrl(login, io, env, githubVerifiedCache, now);
+    return { photoUrl, source: photoUrl ? "github" : null };
   }
 
-  async function resolvePhotoUrl(): Promise<string | null> {
+  async function resolveProfilePhoto(): Promise<{ photoUrl: string | null; source: string | null }> {
     const env = deps.env ?? process.env;
     const envPhoto = httpsUrlOrNull(env.NEXLY_FOUNDER_PHOTO_URL, true);
-    if (envPhoto) return envPhoto;
-    if (cache && now() < cache.expiresAt) return cache.photoUrl;
+    if (envPhoto) return { photoUrl: envPhoto, source: "env" };
+    if (cache && now() < cache.expiresAt) return { photoUrl: cache.photoUrl, source: cache.source };
     if (inflight) return inflight;
     inflight = (async () => {
       const found = await resolveAuto(env);
-      cache = { photoUrl: found, expiresAt: now() + (found ? PHOTO_OK_TTL_MS : PHOTO_FAIL_TTL_MS) };
+      cache = { photoUrl: found.photoUrl, source: found.source, expiresAt: now() + (found.photoUrl ? PHOTO_OK_TTL_MS : PHOTO_FAIL_TTL_MS) };
+      if (!found.photoUrl) logPhotoStage("resolve", "all-stages-failed");
       return found;
     })().finally(() => { inflight = null; });
     return inflight;
   }
 
-  return { resolvePhotoUrl };
+  async function resolvePhotoUrl(): Promise<string | null> {
+    return (await resolveProfilePhoto()).photoUrl;
+  }
+
+  return { resolvePhotoUrl, resolveProfilePhoto };
 }
 
 const defaultFounderPhotoResolver = createFounderPhotoResolver();
@@ -513,7 +578,7 @@ const defaultFounderPhotoResolver = createFounderPhotoResolver();
  */
 export async function resolveFounderProfile(): Promise<FounderProfile> {
   const base = getFounderProfile();
-  if (base.photoUrl) return base;
-  const photoUrl = await defaultFounderPhotoResolver.resolvePhotoUrl();
-  return { ...base, photoUrl };
+  if (base.photoUrl) return { ...base, photoSource: "env" };
+  const { photoUrl, source } = await defaultFounderPhotoResolver.resolveProfilePhoto();
+  return { ...base, photoUrl, photoSource: source };
 }

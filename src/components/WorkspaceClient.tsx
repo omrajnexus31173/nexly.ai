@@ -197,6 +197,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [streamingText, setStreamingText] = useState("");
   const [building, setBuilding] = useState(false);
   const [founderProfile, setFounderProfile] = useState<{ name: string; role: string; photoUrl: string | null; linkedinUrl: string | null } | null>(null);
+  const [founderPhotoBroken, setFounderPhotoBroken] = useState(false);
   // Preview latch: set ONLY when actual generation/build execution starts
   // (engine diff/build events, a done with changed paths, or the explicit
   // Run build button) — never by mode selection or ordinary messages.
@@ -546,6 +547,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               if (event.changedPaths?.length) setLastChangedPaths(event.changedPaths);
             } else if (event.type === "founder_profile") {
               const d = (event.data || {}) as Record<string, unknown>;
+              setFounderPhotoBroken(false);
               setFounderProfile({
                 name: typeof d.name === "string" ? d.name : "Founder",
                 role: typeof d.role === "string" ? d.role : "",
@@ -921,9 +923,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         {founderProfile && (
           <div className="mx-auto flex w-full items-center gap-3 px-3.5 pb-1 pt-2.5" style={{ maxWidth: 780 }} role="note" aria-label="About the founder">
             <div className="flex min-w-0 flex-1 items-center gap-3 rounded-2xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-              {founderProfile.photoUrl ? (
+              {founderProfile.photoUrl && !founderPhotoBroken ? (
                 // eslint-disable-next-line @next/next/no-img-element -- owner-configured founder photo URL
-                <img src={founderProfile.photoUrl} alt={founderProfile.name} className="h-11 w-11 shrink-0 rounded-full object-cover" />
+                <img src={founderProfile.photoUrl} alt={founderProfile.name} className="h-11 w-11 shrink-0 rounded-full object-cover" onError={() => setFounderPhotoBroken(true)} />
               ) : (
                 <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[13px] font-extrabold" style={{ background: "var(--brand-soft)", color: "var(--brand)" }} aria-hidden="true">{founderProfile.name.split(" ").map((w) => w[0]).slice(0, 2).join("")}</span>
               )}

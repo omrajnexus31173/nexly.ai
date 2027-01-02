@@ -197,7 +197,7 @@ export async function runAgentSession(input: {
   if (founderMatch) {
     const founderProfile = await resolveFounderProfile();
     if (founderProfileConfigured(founderProfile)) {
-      await emit({ type: "founder_profile", message: "Founder profile", data: { name: founderProfile.name, role: founderProfile.role, photoUrl: founderProfile.photoUrl, linkedinUrl: founderProfile.linkedinUrl } });
+      await emit({ type: "founder_profile", message: "Founder profile", data: { name: founderProfile.name, role: founderProfile.role, photoUrl: founderProfile.photoUrl, photoSource: founderProfile.photoSource ?? null, linkedinUrl: founderProfile.linkedinUrl } });
     }
   }
   if (memoryNote) await emit({ type: "status", message: memoryNote });
