@@ -46,6 +46,7 @@ import {
   Zap,
 } from "lucide-react";
 import { Brand } from "./Brand";
+import { ClientDate } from "./DateText";
 import { ThemeToggle } from "./ThemeToggle";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { UsageRing } from "./UsageRing";
@@ -181,14 +182,18 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     previewVersion: initialBundle.project.previewVersion || 0,
     messageCount: initialBundle.messages.length,
   }));
-  const [previewWidth, setPreviewWidth] = useState<number>(() => {
+  // 0 = auto responsive preview width until the user drags the divider.
+  // Loaded in an effect (not the initializer): reading localStorage during
+  // render made the first client render differ from the server HTML
+  // (hydration mismatch #418) for returning users.
+  const [previewWidth, setPreviewWidth] = useState<number>(0);
+  useEffect(() => {
     try {
       const raw = localStorage.getItem("nexly-ws-preview");
       const w = raw ? Number(raw) : NaN;
-      if (Number.isFinite(w)) return Math.min(900, Math.max(380, w));
+      if (Number.isFinite(w)) setPreviewWidth(Math.min(900, Math.max(380, w)));
     } catch { /* ignore */ }
-    return 0; // 0 = auto responsive preview width until the user drags the divider
-  });
+  }, []);
   const [resizing, setResizing] = useState(false);
   const [preference, setPreference] = useState("auto");
   const [prompt, setPrompt] = useState("");
@@ -792,7 +797,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                 <MessageSquare size={13} className="shrink-0" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[12px] font-semibold">{c.title}</span>
-                  <span className="block text-[10px] nx-muted">{new Date(c.updatedAt).toLocaleDateString()}</span>
+                  <span className="block text-[10px] nx-muted"><ClientDate value={c.updatedAt} /></span>
                 </span>
               </button>
               <button onClick={() => renameConversation(c)} title="Rename" aria-label={`Rename ${c.title}`} className="ws-nav-mini"><FileText size={12} /></button>
@@ -1090,7 +1095,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                       : <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg" style={{ background: "var(--brand-soft)", color: "var(--brand)" }}><FileText size={17} /></span>}
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-[11.5px] font-semibold">{asset.name}</div>
-                      <div className="truncate text-[10px] nx-muted">{(asset.sizeBytes / 1024).toFixed(1)} KB · {new Date(asset.createdAt).toLocaleDateString()}{asset.prompt ? ` · “${asset.prompt.slice(0, 40)}”` : ""}</div>
+                      <div className="truncate text-[10px] nx-muted">{(asset.sizeBytes / 1024).toFixed(1)} KB · <ClientDate value={asset.createdAt} />{asset.prompt ? ` · “${asset.prompt.slice(0, 40)}”` : ""}</div>
                     </div>
                     <a href={`/api/projects/${bundle.project.id}/assets/${asset.id}`} className="nx-button sm" title="Download asset"><Download size={13} /></a>
                   </div>
@@ -1137,7 +1142,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
                   <pre>{latestBuild.output}</pre>
                   <div className="diag-sub">Recent builds</div>
                   {bundle.builds.slice(0, 5).map((b) => (
-                    <div key={b.id} className="diag-row"><span className={b.status === "success" ? "text-emerald-400" : "text-rose-400"}>●</span><span>{b.status} · v{b.previewVersion} · {b.durationMs}ms</span><span className="ml-auto opacity-60">{new Date(b.createdAt).toLocaleString()}</span></div>
+                    <div key={b.id} className="diag-row"><span className={b.status === "success" ? "text-emerald-400" : "text-rose-400"}>●</span><span>{b.status} · v{b.previewVersion} · {b.durationMs}ms</span><span className="ml-auto opacity-60"><ClientDate value={b.createdAt} variant="datetime" /></span></div>
                   ))}
                 </> : <div className="opacity-70">No build results yet. Press Build to check your app.</div>}
                 {changesData.changed.length > 0 && <>
