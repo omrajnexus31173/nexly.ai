@@ -115,6 +115,10 @@ button { cursor: pointer; }
 .ws-topbar { height: 57px; flex: none; border-bottom: 1px solid rgba(255,255,255,.09); background: #16161b; color: #ececf1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; gap: 10px; }
 .ws-toolbar { height: 48px; flex: none; border-bottom: 1px solid var(--border); background: var(--surface-2); display: flex; align-items: center; justify-content: space-between; padding: 0 14px; gap: 10px; overflow-x: auto; }
 .ws-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 5px var(--ws-preview, minmax(540px, 44%)); }
+/* Conversation-first workspace: before any real build output exists the
+   preview column is not rendered at all, and the chat owns the full
+   width (its content stays capped/centered via .ws-chat-scroll > *). */
+.ws-main.ws-main-conversation { grid-template-columns: minmax(0, 1fr); }
 .ws-divider { position: relative; cursor: col-resize; touch-action: none; z-index: 5; }
 .ws-divider::before { content: ""; position: absolute; inset: 0 2px; border-radius: 3px; background: transparent; transition: background .15s; }
 .ws-divider:hover::before, .ws-shell.resizing .ws-divider::before { background: color-mix(in srgb, var(--brand) 32%, transparent); }
@@ -245,6 +249,7 @@ button { cursor: pointer; }
 
 @media (max-width: 1240px) {
   .ws-main { grid-template-columns: minmax(0, 1fr) 0 var(--ws-preview, minmax(480px, 44%)); }
+  .ws-main.ws-main-conversation { grid-template-columns: minmax(0, 1fr); }
   .ws-divider { display: none; }
 }
 @media (max-width: 880px) {

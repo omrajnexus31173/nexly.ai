@@ -4,6 +4,7 @@ import { runAgentSession } from "@/lib/agent/engine";
 import { prepareAttachments, type PreparedAttachments } from "@/lib/attachment-processing";
 import { requireApiUser } from "@/lib/auth";
 import { getOwnedProject, resolveConversation } from "@/lib/projects";
+import { deriveProjectTitle, isUntitledProjectName } from "@/lib/project-title";
 import { apiErrorResponse, rateLimit, recordAudit } from "@/lib/security";
 import type { OperatingMode } from "@/lib/types";
 import { eq } from "drizzle-orm";
@@ -34,6 +35,20 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     // The user message is inserted inside the stream (below) once
     // attachments are prepared, so its metadata carries accurate
     // name/kind/size/page info from real processing.
+    // Conversation-first projects are born "Untitled project": title the
+    // project (and seed its description) from the first user message —
+    // the same moment the conversation itself gets its title below.
+    // Real names are never overwritten.
+    if (isUntitledProjectName(project.name)) {
+      const title = deriveProjectTitle(prompt);
+      await db.update(projects).set({
+        name: title,
+        ...(project.description?.trim() ? {} : { description: prompt.slice(0, 4000) }),
+        updatedAt: new Date(),
+      }).where(eq(projects.id, id));
+      project.name = title;
+    }
+
     if (conversation.title === "New conversation" || conversation.title === "Main conversation") {
       await db.update(conversations).set({ title: prompt.slice(0, 48), updatedAt: new Date() }).where(eq(conversations.id, conversation.id));
     } else {

@@ -51,6 +51,7 @@ import { MarkdownMessage } from "./MarkdownMessage";
 import { UsageRing } from "./UsageRing";
 import { looksLikePdf, sniffImageMediaType } from "@/lib/attachments";
 import { CheckpointsModal, DeployModal, FeedbackModal, GitHubModal, type WorkspaceProject } from "./WorkspaceModals";
+import { eventStartsBuild, hasExistingBuildOutput, initialWorkspaceMode, readTemplatePrefill } from "@/lib/workspace-preview";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
 
 export type WorkspaceFile = { id: string; path: string; content: string; updatedAt: string };
@@ -174,7 +175,12 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [previewHtml, setPreviewHtml] = useState<string>("");
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewNonce, setPreviewNonce] = useState(0);
-  const [mode, setMode] = useState<OperatingMode>(initialBundle.files.length ? "chat" : "build");
+  const [mode, setMode] = useState<OperatingMode>(() => initialWorkspaceMode({
+    fileCount: initialBundle.files.length,
+    buildCount: initialBundle.builds.length,
+    previewVersion: initialBundle.project.previewVersion || 0,
+    messageCount: initialBundle.messages.length,
+  }));
   const [previewWidth, setPreviewWidth] = useState<number>(() => {
     try {
       const raw = localStorage.getItem("nexly-ws-preview");
@@ -190,6 +196,11 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [agentEvents, setAgentEvents] = useState<AgentEvent[]>([]);
   const [streamingText, setStreamingText] = useState("");
   const [building, setBuilding] = useState(false);
+  // Preview latch: set ONLY when actual generation/build execution starts
+  // (engine diff/build events, a done with changed paths, or the explicit
+  // Run build button) — never by mode selection or ordinary messages.
+  // Sticky for the session so the panel never flickers during conversation.
+  const [buildBegun, setBuildBegun] = useState(false);
   const [newFilePath, setNewFilePath] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
   const [instructionText, setInstructionText] = useState("");
@@ -249,13 +260,14 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
 
   const refreshBundle = useCallback(async (keepDraft = false) => {
     const res = await fetch(`/api/projects/${bundle.project.id}`, { cache: "no-store" });
-    if (!res.ok) return;
+    if (!res.ok) return undefined;
     const next: Bundle = await res.json();
     setBundle(next);
     if (!keepDraft) {
       const nextFile = next.files.find((f) => f.path === selectedPath) || next.files[0];
       if (nextFile) { setSelectedPath(nextFile.path); setDraftContent(nextFile.content); setDirty(false); }
     }
+    return next;
   }, [bundle.project.id, selectedPath]);
 
   useEffect(() => {
@@ -273,6 +285,34 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   }, [bundle.project.previewVersion, bundle.files.length, bundle.project.id]);
 
   useEffect(() => { if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight; }, [bundle.messages.length, agentEvents.length, streamingText]);
+
+  // Preview visibility: shown when the project already has build output,
+  // or once actual generation has begun this session (latched). Before
+  // that the workspace is conversation-only — no empty preview column.
+  const showPreviewPanel = buildBegun || hasExistingBuildOutput({
+    fileCount: bundle.files.length,
+    buildCount: bundle.builds.length,
+    previewVersion: bundle.project.previewVersion || 0,
+  });
+  const showPreviewPanelRef = useRef(showPreviewPanel);
+  useEffect(() => { showPreviewPanelRef.current = showPreviewPanel; }, [showPreviewPanel]);
+
+  // Landing-template intent (?prompt=… forwarded by /projects/new):
+  // prefill the composer and start in Build mode so one tap sends it.
+  // Never auto-sends — the user stays in control of the first message.
+  const templatePrefillAppliedRef = useRef(false);
+  useEffect(() => {
+    if (templatePrefillAppliedRef.current) return;
+    templatePrefillAppliedRef.current = true;
+    const prefill = readTemplatePrefill(window.location.search);
+    if (prefill && initialBundle.messages.length === 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- one-time URL template intent applied on mount
+      setPrompt(prefill.prompt);
+      setMode("build");
+    }
+    // Mount-once intent: initialBundle/prompt are the values at landing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const latestBuild = bundle.builds[0];
   const latestBuildFailed = latestBuild?.status === "failed";
@@ -380,6 +420,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   async function runBuild() {
     if (dirty) await saveCurrentFile(false);
     setBuilding(true);
+    // Pressing Run build IS actual build execution — reveal the panel.
+    setBuildBegun(true);
     openRight("preview");
     try {
       const res = await fetch(`/api/projects/${bundle.project.id}/build`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ checkpoint: false }) });
@@ -474,6 +516,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       let buffer = "";
       let finalMessage = "";
       let sawError = false;
+      let sawBuildWork = false;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -484,6 +527,17 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           if (!line.startsWith("data: ")) continue;
           try {
             const event = JSON.parse(line.slice(6)) as AgentEvent & { ok?: boolean; changedPaths?: string[] };
+            // Actual generation/build execution (diff/build events, or a
+            // done reporting changed files) reveals the preview. Mode
+            // selection and ordinary messages never reach this branch.
+            // Only the FIRST reveal auto-switches the visible pane;
+            // later iterations leave the user's current view alone.
+            if (eventStartsBuild(event)) {
+              sawBuildWork = true;
+              const firstReveal = !showPreviewPanelRef.current;
+              setBuildBegun(true);
+              if (firstReveal) openRight("preview");
+            }
             if (event.type === "delta") {
               setStreamingText((current) => current + event.message);
             } else if ((event.type as string) === "done") {
@@ -500,8 +554,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           } catch { /* partial SSE frame */ }
         }
       }
-      await refreshBundle();
-      if (bundle.files.length > 0 || finalMessage) { setPreviewNonce((n) => n + 1); loadPreview(); }
+      const refreshed = await refreshBundle();
+      if (sawBuildWork || (refreshed && refreshed.files.length > 0)) { setPreviewNonce((n) => n + 1); loadPreview(); }
       if (sawError) setLastFailed({ prompt: text, mode: sendMode, attachments: sendAttachments });
       else if (finalMessage) notify("Agent session complete");
     } catch (err) {
@@ -623,6 +677,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   }
 
   function selectMobileTab(tab: "preview" | "code" | "chat") {
+    if (!showPreviewPanel && tab !== "chat") { setMobileTab("chat"); return; }
     setMobileTab(tab);
     if (tab !== "chat") setRightTab(tab);
   }
@@ -669,16 +724,16 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       </div>
     </header>
 
-    <div className="ws-mobile-tabs">
+    {showPreviewPanel && <div className="ws-mobile-tabs">
       {([["chat", MessageSquare, "Chat"], ["preview", Eye, "Preview"], ["code", Code2, "Code"]] as const).map(([id, Icon, label]) => (
         <button key={id} onClick={() => selectMobileTab(id)} className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[11.5px] font-bold" style={{ color: mobileTab === id ? "var(--brand)" : "var(--muted)", borderBottom: mobileTab === id ? "2px solid var(--brand)" : "2px solid transparent" }} aria-label={label}>
           <Icon size={14} /><span className="ws-hide-mobile">{label}</span>
         </button>
       ))}
-    </div>
+    </div>}
 
     {drawerOpen && <button className="ws-drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-label="Close projects and chats panel" />}
-    <div className="ws-main" data-mobile-view={mobileTab}>
+    <div className={`ws-main${showPreviewPanel ? "" : " ws-main-conversation"}`} data-mobile-view={showPreviewPanel ? mobileTab : "chat"}>
       {/* ── LEFT: slide-over drawer (projects, chats, account) ── */}
       <aside className={`ws-left ws-nav ${drawerOpen ? "open" : ""}`}>
         <div className="ws-nav-head">
@@ -854,7 +909,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
 
         <div className="ws-chat-composer">
           <div className="flex items-center gap-1" role="tablist" aria-label="Agent mode">
-            {(["plan", "build", "chat"] as OperatingMode[]).map((item) => (
+            {(["chat", "plan", "build"] as OperatingMode[]).map((item) => (
               <button key={item} onClick={() => setMode(item)} aria-pressed={mode === item} className="rounded-lg px-2.5 py-1.5 text-[10.5px] font-bold uppercase tracking-wide transition" style={{ background: mode === item ? "var(--brand)" : "var(--surface)", color: mode === item ? "#fff" : "var(--muted)", border: `1px solid ${mode === item ? "var(--brand)" : "var(--border)"}` }}>{item}</button>
             ))}
           </div>
@@ -897,8 +952,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         </div>
       </section>
 
-      <div className="ws-divider" aria-hidden="true" role="separator" onPointerDown={startPreviewResize()} />
-      <aside className="ws-right ws-side">
+      {showPreviewPanel && <div className="ws-divider" aria-hidden="true" role="separator" onPointerDown={startPreviewResize()} />}
+      {showPreviewPanel && <aside className="ws-right ws-side">
         <div className="ws-right-toolbar">
           <div className="ws-seg" role="tablist" aria-label="Workspace view">
             <button className={rightTab === "preview" ? "active" : ""} onClick={() => openRight("preview")} role="tab" aria-selected={rightTab === "preview"}><Eye size={13} /> Preview</button>
@@ -1067,12 +1122,12 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             )}
           </div>
         )}
-      </aside>
+      </aside>}
     </div>
 
-    {modal === "github" && <GitHubModal project={bundle.project} onClose={() => setModal(null)} onRefresh={() => refreshBundle()} notify={notify} />}
-    {modal === "deploy" && <DeployModal project={bundle.project} onClose={() => setModal(null)} onRefresh={() => refreshBundle()} notify={notify} />}
-    {modal === "checkpoints" && <CheckpointsModal project={bundle.project} checkpoints={bundle.checkpoints} onClose={() => setModal(null)} onRefresh={() => refreshBundle()} notify={notify} />}
+    {modal === "github" && <GitHubModal project={bundle.project} onClose={() => setModal(null)} onRefresh={async () => { await refreshBundle(); }} notify={notify} />}
+    {modal === "deploy" && <DeployModal project={bundle.project} onClose={() => setModal(null)} onRefresh={async () => { await refreshBundle(); }} notify={notify} />}
+    {modal === "checkpoints" && <CheckpointsModal project={bundle.project} checkpoints={bundle.checkpoints} onClose={() => setModal(null)} onRefresh={async () => { await refreshBundle(); }} notify={notify} />}
     {modal === "feedback" && <FeedbackModal onClose={() => setModal(null)} notify={notify} />}
     {toast && <div className="nx-toast" style={toast.error ? { background: "#b91c1c", color: "#fff" } : {}}>{toast.message}</div>}
   </div>;
