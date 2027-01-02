@@ -23,6 +23,7 @@ import {
   Loader2,
   LogOut,
   MessageSquare,
+  MessageSquarePlus,
   Monitor,
   MoreHorizontal,
   Paperclip,
@@ -49,7 +50,7 @@ import { ThemeToggle } from "./ThemeToggle";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { UsageRing } from "./UsageRing";
 import { looksLikePdf, sniffImageMediaType } from "@/lib/attachments";
-import { CheckpointsModal, DeployModal, GitHubModal, type WorkspaceProject } from "./WorkspaceModals";
+import { CheckpointsModal, DeployModal, FeedbackModal, GitHubModal, type WorkspaceProject } from "./WorkspaceModals";
 import type { AgentEvent, OperatingMode } from "@/lib/types";
 
 export type WorkspaceFile = { id: string; path: string; content: string; updatedAt: string };
@@ -193,7 +194,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [showNewFile, setShowNewFile] = useState(false);
   const [instructionText, setInstructionText] = useState("");
   const [instructionCategory, setInstructionCategory] = useState("requirement");
-  const [modal, setModal] = useState<"github" | "deploy" | "checkpoints" | null>(null);
+  const [modal, setModal] = useState<"github" | "deploy" | "checkpoints" | "feedback" | null>(null);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
   const [showPlan, setShowPlan] = useState(false);
   const [topMenuOpen, setTopMenuOpen] = useState(false);
@@ -659,6 +660,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               <button className="ws-menu-item" role="menuitem" onClick={() => { setTopMenuOpen(false); setModal("github"); }}><GitBranch size={13} /> {bundle.project.repositoryFullName ? "GitHub · Synced" : "GitHub sync"}</button>
               <a className="ws-menu-item" role="menuitem" href={`/api/projects/${bundle.project.id}/download`} onClick={() => setTopMenuOpen(false)}><Download size={13} /> Download project (.zip)</a>
               <Link className="ws-menu-item" role="menuitem" href="/settings" onClick={() => setTopMenuOpen(false)}><Settings size={13} /> Settings</Link>
+              <button className="ws-menu-item" role="menuitem" onClick={() => { setTopMenuOpen(false); setModal("feedback"); }}><MessageSquarePlus size={13} /> Send feedback</button>
               <button className="ws-menu-item" role="menuitem" onClick={logout}><LogOut size={13} /> Sign out</button>
               <div className="ws-menu-item" style={{ justifyContent: "space-between" }}><span>Theme</span><ThemeToggle /></div>
             </div>
@@ -1071,6 +1073,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     {modal === "github" && <GitHubModal project={bundle.project} onClose={() => setModal(null)} onRefresh={() => refreshBundle()} notify={notify} />}
     {modal === "deploy" && <DeployModal project={bundle.project} onClose={() => setModal(null)} onRefresh={() => refreshBundle()} notify={notify} />}
     {modal === "checkpoints" && <CheckpointsModal project={bundle.project} checkpoints={bundle.checkpoints} onClose={() => setModal(null)} onRefresh={() => refreshBundle()} notify={notify} />}
+    {modal === "feedback" && <FeedbackModal onClose={() => setModal(null)} notify={notify} />}
     {toast && <div className="nx-toast" style={toast.error ? { background: "#b91c1c", color: "#fff" } : {}}>{toast.message}</div>}
   </div>;
 }

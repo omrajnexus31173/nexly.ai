@@ -4,7 +4,7 @@ import { runAgentSession } from "@/lib/agent/engine";
 import { prepareAttachments, type PreparedAttachments } from "@/lib/attachment-processing";
 import { requireApiUser } from "@/lib/auth";
 import { getOwnedProject, resolveConversation } from "@/lib/projects";
-import { apiErrorResponse, rateLimit } from "@/lib/security";
+import { apiErrorResponse, rateLimit, recordAudit } from "@/lib/security";
 import type { OperatingMode } from "@/lib/types";
 import { eq } from "drizzle-orm";
 
@@ -65,6 +65,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
             mode,
             metadata: prepared.metadata.length ? { attachments: prepared.metadata } : {},
           });
+          if (prepared.rejected.length) { void recordAudit(user.id, id, "attachments.rejected", { count: prepared.rejected.length }); }
           const effectivePrompt = `${prompt}${prepared.context}`;
           const result = await runAgentSession({ userId: user.id, projectId: id, prompt: effectivePrompt, mode, preference, signal: abortController.signal, images: prepared.images, onEvent: send });
           await db.insert(projectMessages).values({ userId: user.id, projectId: id, conversationId: conversation.id, role: "assistant", content: result.message || "Task completed.", mode, providerUsed: result.modelLabel, metadata: { changedPaths: result.changedPaths, fallbackFrom: result.fallbackFrom } });

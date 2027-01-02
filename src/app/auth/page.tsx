@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowRight, CheckCircle2, Sparkles, Loader2 } from "lucide-react";
@@ -16,6 +16,8 @@ function AuthContent() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState(() => (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") || "" : ""));
+  const [betaEnabled, setBetaEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -24,7 +26,7 @@ function AuthContent() {
     setError("");
     setBusy(true);
     try {
-      const res = await fetch(`/api/auth/${mode}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, email, password }) });
+      const res = await fetch(`/api/auth/${mode}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(mode === "register" ? { name, email, password, ...(inviteCode.trim() ? { inviteCode: inviteCode.trim() } : {}) } : { name, email, password }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Authentication failed");
       router.push(next.startsWith("/") ? next : "/dashboard");
@@ -32,6 +34,12 @@ function AuthContent() {
     } catch (err) { setError(err instanceof Error ? err.message : "Authentication failed"); }
     finally { setBusy(false); }
   }
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/auth/beta-status").then((r) => r.json()).then((d) => { if (!cancelled) setBetaEnabled(Boolean(d.inviteOnly)); }).catch(() => { if (!cancelled) setBetaEnabled(null); });
+    return () => { cancelled = true; };
+  }, []);
 
   async function openDemo() {
     setError("");
@@ -72,6 +80,7 @@ function AuthContent() {
           {mode === "register" && <div><label className="nx-label">Your name</label><input className="nx-input" required minLength={2} value={name} onChange={(e) => setName(e.target.value)} placeholder="Alex Morgan" /></div>}
           <div><label className="nx-label">Email address</label><input type="email" className="nx-input" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" /></div>
           <div><label className="nx-label">Password</label><input type="password" className="nx-input" required minLength={mode === "register" ? 8 : 1} value={password} onChange={(e) => setPassword(e.target.value)} placeholder={mode === "register" ? "At least 8 characters" : "Enter password"} /></div>
+          {mode === "register" && (betaEnabled || inviteCode) && <div><label className="nx-label">Beta invite code</label><input className="nx-input" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} placeholder="Enter the code from your invitation" autoComplete="off" /><p className="nx-muted mt-1 text-[11px]">NEXLY is in a small private beta. Paste the invite code you received to create your account.</p></div>}
           {error && <div className="rounded-xl px-3 py-2.5 text-[12.5px] font-semibold" style={{ background: "rgba(220,38,38,.1)", color: "var(--red)" }}>{error}</div>}
           <button className="nx-button primary w-full" disabled={busy}>{busy ? <Loader2 size={16} className="animate-spin" /> : <ArrowRight size={16} />}{mode === "login" ? "Sign in to workspace" : "Create free account"}</button>
         </form>
