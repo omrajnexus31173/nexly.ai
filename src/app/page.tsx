@@ -17,6 +17,9 @@ import {
   Code2,
   Eye,
   SlidersHorizontal,
+  Image as ImageIcon,
+  FileText,
+  ScanText,
 } from "lucide-react";
 import { getCurrentUser } from "@/lib/auth";
 import { isGithubOauthConfigured } from "@/lib/integrations/github";
@@ -46,7 +49,7 @@ export default async function HomePage() {
             <h1 className="hero-title">Build anything.<br /><span style={{ color: "var(--brand)" }}>Just describe it.</span></h1>
             <p className="hero-subtitle">NEXLY turns natural language into complete, editable, testable software projects. Plan the architecture, generate real source files, inspect a live preview, and ship through GitHub and Vercel.</p>
             <div className="hero-actions">
-              <Link href={user ? "/projects/new" : "/auth?mode=register"} className="nx-button primary" style={{ padding: "13px 20px", fontSize: 14 }}>Start building for free <ArrowRight size={17} /></Link>
+              <Link href={user ? "/projects/new" : "/auth?mode=register"} className="nx-button primary" style={{ padding: "13px 20px", fontSize: 14 }}>Start using NEXLY AI <ArrowRight size={17} /></Link>
               <Link href="/auth" className="nx-button" style={{ padding: "13px 18px" }}><Play size={15} /> Explore live demo</Link>
             </div>
             <div className="hero-trust">
@@ -89,6 +92,18 @@ export default async function HomePage() {
         </div>
       </section>
 
+      <section id="multimodal" className="nx-container py-16">
+        <div className="text-center"><span className="nx-pill brand">FILES IN, ANSWERS OUT</span><h2 className="nx-section-title mt-3">Understand documents, not just prompts</h2><p className="nx-muted mx-auto mt-2 max-w-2xl text-[14.5px]">Attach a screenshot, a scanned PDF, or a research paper. NEXLY extracts the text, renders the pages, runs OCR where needed, and grounds its answers in what is actually on the page.</p></div>
+        <div className="mt-9 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+          {[
+            { icon: ImageIcon, title: "Image understanding", desc: "Screenshots, error screens, architecture diagrams, flowcharts, and Excel tables are analyzed by vision-capable models, with visible facts kept separate from interpretation." },
+            { icon: ScanText, title: "Scanned PDFs via OCR", desc: "Image-based and mixed PDFs are read page by page — OCR text plus rendered page images — so scans answer just as reliably as digital files." },
+            { icon: FileText, title: "Page-specific answers", desc: "Ask about page 6 of a paper and the answer comes from page 6, tables and charts included, cited by page number." },
+            { icon: ShieldCheck, title: "Transparent budgets", desc: "A usage ring in the workspace shows spend against your monthly budget from the server ledger. Paid calls pause at your limit; the free built-in model keeps working." },
+          ].map((feature) => { const Icon = feature.icon; return <div key={feature.title} className="nx-card feature-card"><div className="example-icon"><Icon size={19} /></div><h3 className="text-[16px] font-bold">{feature.title}</h3><p className="nx-muted m-0 text-[13px] leading-relaxed">{feature.desc}</p></div>; })}
+        </div>
+      </section>
+
       <section id="workflow" className="nx-container py-16">
         <div className="nx-card p-7 sm:p-10">
           <div className="grid gap-8 lg:grid-cols-[.8fr_1.2fr] lg:items-center">
@@ -114,6 +129,25 @@ export default async function HomePage() {
             { name: "Vercel", detail: "Real preview & production deployments via API", status: vercelOauth ? "OAuth ready" : "Token / OAuth setup" },
             { name: "AI Providers", detail: "OpenAI, Anthropic, Gemini, DeepSeek + Local Architect", status: "Budget-gated BYOK" },
           ].map((integration) => <div key={integration.name} className="nx-card p-5"><div className="flex items-center justify-between gap-2"><h3 className="text-[14.5px] font-bold">{integration.name}</h3><GitBranch size={16} style={{ color: "var(--brand)" }} /></div><p className="nx-muted mt-2 text-[12.5px] leading-relaxed">{integration.detail}</p><span className="nx-pill success mt-4" style={{ fontSize: 10 }}>{integration.status}</span></div>)}
+        </div>
+      </section>
+
+      <section id="faq" className="nx-container py-16">
+        <div className="text-center"><span className="nx-pill brand">QUESTIONS</span><h2 className="nx-section-title mt-3">Frequently asked questions</h2></div>
+        <div className="mx-auto mt-9 grid max-w-3xl gap-3">
+          {[
+            { q: "Which AI models can I use?", a: "OpenAI, Anthropic, Gemini, and DeepSeek — with your own API keys (BYOK) stored encrypted in Settings — plus a free built-in Local Architect that works with no keys at all. NEXLY routes each request to the best eligible model and falls back automatically if a provider fails." },
+            { q: "What files can I attach?", a: "PNG, JPG, WEBP, and GIF images; PDFs — text-based, scanned (read via OCR), mixed, and multi-page; and text files (TXT, Markdown, JSON, CSV, HTML, JS/TS/CSS). You can attach up to 4 files per message. DOCX and XLSX are not supported yet — save those as PDF or text first." },
+            { q: "Can it read documents and charts accurately?", a: "NEXLY extracts the text layer, renders relevant pages as images, and OCRs scanned pages, then instructs the model to quote values exactly as shown, cite page numbers, and say when something is unreadable instead of guessing." },
+            { q: "How much will it cost me?", a: "The Local Architect is free. Paid models only run when you enable paid usage and set a monthly budget in Settings; a ring in the workspace shows spend vs. budget in real time, and paid calls pause at your limit. With your own keys, the provider bills you directly." },
+            { q: "Is my data private?", a: "Projects and conversations are scoped to your account, passwords and session tokens are hashed, and API keys are encrypted and never sent back to your browser. Attachments are sent only to the AI provider you select. The full details are in the Privacy Policy." },
+            { q: "Can I take my work with me?", a: "Yes. Download any project as a ZIP, export your data from Settings, or sync generated code to your own GitHub repository and deploy with your Vercel account." },
+          ].map((item) => (
+            <details key={item.q} className="nx-card" style={{ padding: "16px 20px" }}>
+              <summary style={{ fontWeight: 700, fontSize: 15, cursor: "pointer" }}>{item.q}</summary>
+              <p className="nx-muted" style={{ margin: "10px 0 0", fontSize: 13.5, lineHeight: 1.65 }}>{item.a}</p>
+            </details>
+          ))}
         </div>
       </section>
 

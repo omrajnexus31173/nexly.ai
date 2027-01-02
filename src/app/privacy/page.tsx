@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/privacy" },
   title: "Privacy Policy — NEXLY.AI",
   description: "How NEXLY AI handles account data, project content, attachments, and AI-provider traffic.",
 };
