@@ -593,8 +593,11 @@ describe("IP classifier spot checks (scrape URL guard)", () => {
 describe("intent classification (search routing)", () => {
   it("isWebSearchRequest detects search + named-entity + URL requests only", () => {
     assert.equal(intent.isWebSearchRequest("search about OMRAJSINH RAVALJI"), true);
-    assert.equal(intent.isWebSearchRequest("Who is OMRAJSINH RAVALJI?"), true);
-    assert.equal(intent.isWebSearchRequest("who is omrajsinh ravalji?"), true);
+    // Founder identity questions use verified platform facts, not search
+    // (Phase 10) — but a non-founder named entity still routes to search.
+    assert.equal(intent.isWebSearchRequest("Who is OMRAJSINH RAVALJI?"), false);
+    assert.equal(intent.isWebSearchRequest("who is omrajsinh ravalji?"), false);
+    assert.equal(intent.isWebSearchRequest("Who is Ada Lovelace?"), true);
     assert.equal(intent.isWebSearchRequest("What is the capital of France?"), true);
     assert.equal(intent.isWebSearchRequest("read https://example.org/page and tell me about it"), true);
     assert.equal(intent.isWebSearchRequest("today there is a special day"), false);
