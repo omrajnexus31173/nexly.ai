@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Privacy Policy
+    url: https://nexlyai.vercel.app/privacy
+    about: How NEXLY AI handles your data, attachments, and API keys
+  - name: Terms of Service
+    url: https://nexlyai.vercel.app/terms
+    about: The terms governing use of NEXLY AI

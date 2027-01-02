@@ -878,7 +878,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           )}
           <div className="flex items-end gap-2">
             <input ref={fileInputRef} type="file" multiple accept=".txt,.md,.json,.csv,.html,.js,.ts,.tsx,.css,.pdf,image/png,image/jpeg,image/webp,image/gif" className="hidden" onChange={(e) => { handleComposerFiles(e.target.files); e.target.value = ""; }} aria-label="Attach files" />
-            <button className="nx-button sm" style={{ padding: "9px 10px" }} disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Add files" aria-label="Attach files"><Paperclip size={15} /></button>
+            <button className="nx-button sm" style={{ padding: "9px 10px" }} disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Attach images (PNG/JPG/WEBP/GIF), PDFs, or text files" aria-label="Attach files"><Paperclip size={15} /></button>
             <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Describe your plan…" : mode === "build" ? "Describe what to change…" : "Ask a question…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} onDragOver={onComposerDragOver} onDrop={onComposerDrop} onPaste={onComposerPaste} aria-label="Message NEXLY" />
             {agentBusy
               ? <button className="nx-button danger" style={{ padding: "10px 12px" }} onClick={stopAgent} title="Stop generation" aria-label="Stop generation"><Square size={15} /></button>

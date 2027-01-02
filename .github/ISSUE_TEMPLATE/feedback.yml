@@ -1,0 +1,40 @@
+name: Product feedback
+description: Report a bug, an incorrect AI answer, a document-understanding problem, or request a feature.
+title: "[Feedback] "
+labels: ["feedback"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Bug report
+        - Incorrect AI answer
+        - Document understanding problem (image/PDF)
+        - Feature request
+        - General suggestion
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: |
+        Steps to reproduce (for bugs), the model/provider you used, and relevant details.
+        IMPORTANT: Do not paste private conversations, uploaded documents, personal data, or API keys into this issue. Describe the problem instead — maintainers cannot see your workspace data.
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Live site / anything else relevant
+      placeholder: e.g. nexlyai.vercel.app, desktop or mobile browser
+    validations:
+      required: false
