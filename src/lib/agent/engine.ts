@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { projectInstructions, projectMessages, projects } from "@/db/schema";
 import { invokeModel, selectEligibleModels, summarizeProviderFailures, PROVIDER_ERROR_KIND_LABELS, type ChatMessage, type ProviderErrorKind, type ProviderFailureEntry } from "@/lib/ai/providers";
 import { classifyConversationalIntent, conversationalLocalResponse, isWebSearchRequest } from "@/lib/agent/intent";
-import { founderAnswer, founderIdentityPrompt, founderProfileConfigured, getFounderProfile, matchFounderQuery, type FounderMatch } from "@/lib/founder";
+import { founderAnswer, founderIdentityPrompt, founderProfileConfigured, matchFounderQuery, resolveFounderProfile, type FounderMatch } from "@/lib/founder";
 import { extractMemories } from "@/lib/memory";
 import { createCheckpoint, getProjectFiles, saveFileMap } from "@/lib/projects";
 import { safeProjectPath } from "@/lib/security";
@@ -194,9 +194,11 @@ export async function runAgentSession(input: {
 
   // Founder profile card (photo/LinkedIn) only when the owner has
   // configured real assets — the event carries configured values only.
-  const founderProfile = getFounderProfile();
-  if (founderMatch && founderProfileConfigured(founderProfile)) {
-    await emit({ type: "founder_profile", message: "Founder profile", data: { name: founderProfile.name, role: founderProfile.role, photoUrl: founderProfile.photoUrl, linkedinUrl: founderProfile.linkedinUrl } });
+  if (founderMatch) {
+    const founderProfile = await resolveFounderProfile();
+    if (founderProfileConfigured(founderProfile)) {
+      await emit({ type: "founder_profile", message: "Founder profile", data: { name: founderProfile.name, role: founderProfile.role, photoUrl: founderProfile.photoUrl, linkedinUrl: founderProfile.linkedinUrl } });
+    }
   }
   if (memoryNote) await emit({ type: "status", message: memoryNote });
 

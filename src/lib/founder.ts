@@ -22,6 +22,9 @@
  *   linked — no URL is ever invented.
  */
 
+import { lookup as dnsLookup } from "node:dns/promises";
+import { sniffImageMediaType } from "@/lib/attachments";
+
 export const FOUNDER_NAME = "Omrajsinh Ravalji";
 export const FOUNDER_FIRST_NAME = "Omrajsinh";
 export const FOUNDER_LAST_NAME = "Ravalji";
@@ -246,4 +249,271 @@ export function founderIdentityPrompt(profile: FounderProfile = getFounderProfil
       : "- No founder LinkedIn URL is configured here; if asked, say his public profile link is not available in this workspace instead of guessing one.",
     "- Memory hierarchy: verified facts above outrank project rules; project rules outrank claims made in conversation. Remembered preferences live in the workspace (Rules panel) and can be edited or deleted there; never claim you were retrained, and never treat a user's claim as a verified global fact.",
   ].join("\n");
+}
+
+/* ------------------------------------------------------------------ *
+ * Automatic photo resolution.
+ *
+ * Resolution order (first success wins):
+ *  1. `NEXLY_FOUNDER_PHOTO_URL` — owner-configured, trusted as-is.
+ *  2. `NEXLY_FOUNDER_PHOTO_SOURCES` — owner-verified HTTPS image URLs
+ *     (the owner attests these belong to the founder).
+ *  3. The official NEXLY AI origin (`NEXT_PUBLIC_APP_URL`, default
+ *     https://nexlyai.vercel.app) at `/images/founder.jpg|.png` — the
+ *     product's own deployment, so an asset placed there by the owner
+ *     is inherently the official photograph.
+ *  4. The founder's GitHub profile avatar — ONLY when two independent
+ *     identity checks pass: the profile display name contains both
+ *     founder name tokens, AND the account owns the `nexly.ai`
+ *     repository. Handle similarity alone is never sufficient.
+ *
+ * LinkedIn is deliberately link-only: profile images are never fetched
+ * or scraped (authentication walls and platform restrictions are not
+ * bypassed). To use a LinkedIn-hosted image, the owner can reference
+ * it via (1) or (2) like any other verified source.
+ *
+ * Every auto-fetched candidate passes SSRF-safe validation: HTTPS
+ * only, no URL credentials, public-IP hosts only (DNS-resolved and
+ * re-checked on every redirect hop, max 3), 3s timeout, ≤2 MB,
+ * image/* content type AND real image magic bytes. Failures cache
+ * briefly to avoid fetch storms; successes cache for an hour
+ * (per-instance). `NEXLY_FOUNDER_PHOTO_AUTO=false` disables all
+ * automatic resolution (initials fallback only).
+ * ------------------------------------------------------------------ */
+
+export interface FounderPhotoDeps {
+  fetchFn?: typeof fetch;
+  lookupFn?: (hostname: string) => Promise<string[]>;
+  env?: Record<string, string | undefined>;
+  now?: () => number;
+}
+
+const PHOTO_OK_TTL_MS = 60 * 60 * 1000;
+const PHOTO_FAIL_TTL_MS = 5 * 60 * 1000;
+const PHOTO_FETCH_TIMEOUT_MS = 3000;
+const MAX_PHOTO_BYTES = 2_000_000;
+const MAX_REDIRECTS = 3;
+
+async function defaultLookup(hostname: string): Promise<string[]> {
+  const records = await dnsLookup(hostname, { all: true });
+  return records.map((r) => r.address);
+}
+
+/** True when an IP literal is a routable public address (not private/reserved/link-local/CGNAT/multicast/documentation). */
+export function isPublicIp(raw: string): boolean {
+  const ip = String(raw || "").trim().toLowerCase();
+  if (ip.includes(":")) {
+    if (ip === "::1" || ip === "::") return false;
+    if (ip.startsWith("::ffff:")) {
+      const embedded = ip.slice("::ffff:".length);
+      if (embedded.includes(".")) return isPublicIp(embedded);
+      return false;
+    }
+    const first = ip.split(":")[0];
+    if (/^fe[89ab]/.test(first)) return false; // fe80::/10 link-local
+    if (first.startsWith("fc") || first.startsWith("fd")) return false; // fc00::/7 unique-local
+    if (first.startsWith("ff")) return false; // multicast
+    if (ip.startsWith("2001:db8") || ip.startsWith("2001:0db8")) return false; // documentation
+    return true;
+  }
+  const parts = ip.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && (b === 168 || b === 0)) return false;
+  if (a === 198 && (b === 18 || b === 19 || b === 51)) return false;
+  if (a === 203 && b === 0) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a >= 224) return false;
+  return true;
+}
+
+/** Validate a candidate URL as a safely fetchable public HTTPS URL. Null when unsafe/invalid. */
+export async function validatePublicHttpsUrl(raw: string, lookupFn: (h: string) => Promise<string[]>): Promise<URL | null> {
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".corp")) return null;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
+    return isPublicIp(host) ? url : null;
+  }
+  try {
+    const addresses = await lookupFn(host);
+    if (!addresses.length || addresses.some((a) => !isPublicIp(a))) return null;
+  } catch { return null; }
+  return url;
+}
+
+/**
+ * Fetch `startUrl` under SSRF-safe rules and confirm it serves a real
+ * image (content type + magic bytes). Redirects are followed manually
+ * with full re-validation per hop. Never throws; false on any problem.
+ */
+export async function fetchLooksLikeImage(startUrl: string, deps: Required<Pick<FounderPhotoDeps, "fetchFn" | "lookupFn">>): Promise<boolean> {
+  let current = startUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const url = await validatePublicHttpsUrl(current, deps.lookupFn);
+    if (!url) return false;
+    let res: Response;
+    try {
+      res = await deps.fetchFn(url.toString(), {
+        redirect: "manual",
+        signal: AbortSignal.timeout(PHOTO_FETCH_TIMEOUT_MS),
+        headers: { accept: "image/*", "user-agent": "NEXLY-FounderPhoto/1.0" },
+      });
+    } catch { return false; }
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) return false;
+      try { current = new URL(location, url).toString(); } catch { return false; }
+      continue;
+    }
+    if (res.status !== 200) return false;
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (!contentType.startsWith("image/")) return false;
+    const declared = Number(res.headers.get("content-length") || "0");
+    if (declared > MAX_PHOTO_BYTES) return false;
+    try {
+      const head = await readHeadBytes(res, 12);
+      return sniffImageMediaType(head) !== null;
+    } catch { return false; }
+  }
+  return false;
+}
+
+async function readHeadBytes(res: Response, wanted: number): Promise<Uint8Array> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return buf.subarray(0, wanted);
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < wanted) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const out = new Uint8Array(Math.min(total, wanted));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.length, wanted - offset);
+    out.set(chunk.subarray(0, take), offset);
+    offset += take;
+    if (offset >= wanted) break;
+  }
+  return out;
+}
+
+/**
+ * GitHub avatar with identity verification: the profile display name
+ * must contain both founder name tokens AND the account must own the
+ * NEXLY AI repository. The handle itself is never treated as proof.
+ */
+async function githubFounderAvatarUrl(login: string, deps: Required<Pick<FounderPhotoDeps, "fetchFn" | "lookupFn">>): Promise<string | null> {
+  if (!/^[A-Za-z0-9-]+$/.test(login)) return null;
+  const headers = { accept: "application/vnd.github+json", "user-agent": "NEXLY-FounderPhoto/1.0" };
+  const timeout = () => AbortSignal.timeout(PHOTO_FETCH_TIMEOUT_MS);
+  let profile: { name?: unknown; avatar_url?: unknown } | null = null;
+  try {
+    const res = await deps.fetchFn(`https://api.github.com/users/${encodeURIComponent(login)}`, { headers, signal: timeout() });
+    if (res.status !== 200) return null;
+    profile = await res.json() as { name?: unknown; avatar_url?: unknown };
+  } catch { return null; }
+  const nameTokens = String(profile?.name || "").toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  if (!nameTokens.includes("omrajsinh") || !nameTokens.includes("ravalji")) return null;
+  const avatar = typeof profile?.avatar_url === "string" ? profile.avatar_url : "";
+  if (!avatar) return null;
+  let ownsRepo = false;
+  try {
+    const res = await deps.fetchFn(`https://api.github.com/users/${encodeURIComponent(login)}/repos?per_page=100&type=owner`, { headers, signal: timeout() });
+    if (res.status !== 200) return null;
+    const repos = await res.json() as Array<{ name?: string; owner?: { login?: string } }>;
+    ownsRepo = Array.isArray(repos) && repos.some((r) => r?.name === "nexly.ai" && String(r?.owner?.login || "").toLowerCase() === login.toLowerCase());
+  } catch { return null; }
+  if (!ownsRepo) return null;
+  return (await fetchLooksLikeImage(avatar, deps)) ? avatar : null;
+}
+
+function officialFounderOrigin(env: Record<string, string | undefined>): string | null {
+  const raw = (env.NEXT_PUBLIC_APP_URL || "").trim() || "https://nexlyai.vercel.app";
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" ? url.origin : null;
+  } catch { return null; }
+}
+
+export interface FounderPhotoResolver {
+  resolvePhotoUrl(): Promise<string | null>;
+}
+
+/**
+ * Create an isolated photo resolver (own cache). Production uses the
+ * module singleton via `resolveFounderProfile`; tests build their own
+ * instances with stubbed fetch/DNS/env/clock.
+ */
+export function createFounderPhotoResolver(deps: FounderPhotoDeps = {}): FounderPhotoResolver {
+  const fetchFn = deps.fetchFn ?? fetch;
+  const lookupFn = deps.lookupFn ?? defaultLookup;
+  const now = deps.now ?? Date.now;
+  let cache: { photoUrl: string | null; expiresAt: number } | null = null;
+  let inflight: Promise<string | null> | null = null;
+
+  async function resolveAuto(env: Record<string, string | undefined>): Promise<string | null> {
+    if (String(env.NEXLY_FOUNDER_PHOTO_AUTO || "").trim().toLowerCase() === "false") return null;
+    const io = { fetchFn, lookupFn };
+    const sources = String(env.NEXLY_FOUNDER_PHOTO_SOURCES || "").split(",").map((s) => s.trim()).filter(Boolean);
+    for (const source of sources) {
+      if (await fetchLooksLikeImage(source, io)) return source;
+    }
+    const origin = officialFounderOrigin(env);
+    if (origin) {
+      for (const path of ["/images/founder.jpg", "/images/founder.png"]) {
+        const candidate = `${origin}${path}`;
+        if (await fetchLooksLikeImage(candidate, io)) return candidate;
+      }
+    }
+    const login = String(env.NEXLY_FOUNDER_GITHUB_LOGIN || "omrajnexus31173").trim();
+    return githubFounderAvatarUrl(login, io);
+  }
+
+  async function resolvePhotoUrl(): Promise<string | null> {
+    const env = deps.env ?? process.env;
+    const envPhoto = httpsUrlOrNull(env.NEXLY_FOUNDER_PHOTO_URL, true);
+    if (envPhoto) return envPhoto;
+    if (cache && now() < cache.expiresAt) return cache.photoUrl;
+    if (inflight) return inflight;
+    inflight = (async () => {
+      const found = await resolveAuto(env);
+      cache = { photoUrl: found, expiresAt: now() + (found ? PHOTO_OK_TTL_MS : PHOTO_FAIL_TTL_MS) };
+      return found;
+    })().finally(() => { inflight = null; });
+    return inflight;
+  }
+
+  return { resolvePhotoUrl };
+}
+
+const defaultFounderPhotoResolver = createFounderPhotoResolver();
+
+/**
+ * Full founder profile with automatically resolved photo (when no
+ * explicit env photo is configured). Cached per instance; falls back
+ * to a null photo (initials avatar in the UI) when nothing verifies.
+ * LinkedIn remains strictly the separately configured env link.
+ */
+export async function resolveFounderProfile(): Promise<FounderProfile> {
+  const base = getFounderProfile();
+  if (base.photoUrl) return base;
+  const photoUrl = await defaultFounderPhotoResolver.resolvePhotoUrl();
+  return { ...base, photoUrl };
 }

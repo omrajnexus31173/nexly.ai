@@ -252,7 +252,8 @@ test("engine: memory persists via project instructions and is acknowledged in ev
 
 test("engine: founder profile event fires only when assets are configured", async () => {
   const src = await read("src/lib/agent/engine.ts");
-  assert.match(src, /founderMatch && founderProfileConfigured\(founderProfile\)/);
+  assert.match(src, /if \(founderMatch\) \{\s*const founderProfile = await resolveFounderProfile\(\);/);
+  assert.match(src, /founderProfileConfigured\(founderProfile\)/);
   assert.match(src, /type: "founder_profile"/);
 });
 
