@@ -164,3 +164,33 @@ test("no schema migration: beta/workspace redesign added no columns", async () =
   const src = await read("src/db/schema.ts");
   assert.doesNotMatch(src, /untitled|conversationProject|previewVisible|buildBegun/);
 });
+
+// ---------- Premium workspace design system (visual transformation) ----------
+
+test("premium composer: elevated box, focus ring, gradient send, segmented mode tabs", async () => {
+  const css = await read("src/app/globals.css");
+  const src = await read("src/components/WorkspaceClient.tsx");
+  assert.match(css, /\.ws-composer-box \{[^}]*border-radius: 22px/);
+  assert.match(css, /\.ws-composer-box:focus-within \{[^}]*var\(--ring\)/);
+  assert.match(css, /\.ws-composer-send \{[^}]*background: var\(--brand-grad\)/);
+  assert.match(css, /\.ws-mode-tab\.active \{[^}]*background: var\(--brand-grad\)/);
+  assert.match(css, /--brand-grad: linear-gradient\(135deg/);
+  assert.match(src, /className="ws-composer-box"/);
+  assert.match(src, /className="ws-composer-input"/);
+  assert.match(src, /className=\{`ws-mode-tab \$\{mode === item \? "active" : ""\}`\}/);
+  // Composition survived the redesign: same handlers and aria labels.
+  assert.match(src, /aria-label="Message NEXLY"/);
+  assert.match(src, /aria-label="Model preference"/);
+  assert.match(src, /aria-label="Attach files"/);
+  assert.match(src, /onDragOver=\{onComposerDragOver\} onDrop=\{onComposerDrop\} onPaste=\{onComposerPaste\}/);
+});
+
+test("premium messages: right-aligned user bubble, branded assistant author, readable markdown", async () => {
+  const css = await read("src/app/globals.css");
+  const src = await read("src/components/WorkspaceClient.tsx");
+  assert.match(css, /\.ws-chat-scroll > \.ws-chat-bubble\.user \{[^}]*align-self: flex-end/);
+  assert.match(css, /\.ws-chat-bubble:not\(\.user\) \.ws-msg-author::before \{[^}]*background: var\(--brand-grad\)/);
+  assert.match(css, /\.markdown-body \{ font-size: 14\.5px; line-height: 1\.72;/);
+  assert.match(src, /ws-msg-author/);
+  assert.match(src, /ws-msg-label/);
+});
