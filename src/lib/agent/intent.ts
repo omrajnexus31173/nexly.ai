@@ -13,6 +13,8 @@
 // like "yes please"), means "not conversational" and the normal
 // mode-based flow (with tools and project context) runs unchanged.
 
+import { matchFounderQuery } from "@/lib/founder";
+
 export type ConversationalCategory = "greeting" | "thanks" | "farewell" | "wellbeing" | "capability" | "casual";
 
 export interface ConversationalIntent {
@@ -69,6 +71,13 @@ function hasNamedEntityQuestion(prompt: string): boolean {
 
 export function isWebSearchRequest(prompt: string): boolean {
   const text = prompt.trim().toLowerCase().replace(/\s+/g, " ");
+  // Explicit search/URL requests always take the tool flow — even
+  // about the founder ("search about Omrajsinh Ravalji").
+  if (SEARCH_SIGNAL.test(text) || /https?:\/\//i.test(prompt)) return true;
+  // Founder identity questions are answered from verified platform
+  // facts (see @/lib/founder) — never routed to web search, where
+  // they would be guessed at. This outranks the named-entity rule.
+  if (matchFounderQuery(prompt)) return false;
   // A URL in the prompt asks to read/fetch external content — that
   // is tool work (web_scrape/web_search), never small talk.
   return SEARCH_SIGNAL.test(text) || hasNamedEntityQuestion(prompt) || /^who\s+(is|was|were)\b/.test(text) || /https?:\/\//i.test(prompt);
@@ -81,6 +90,10 @@ export function classifyConversationalIntent(prompt: string): ConversationalInte
   // Long, detailed prompts are work requests, not small talk — even
   // when they open with a greeting ("Hi, please build a full app...").
   if (words.length > 20 || text.length > 200) return null;
+  // Founder identity questions take the verified-facts path in the
+  // engine (local responder or provider system prompt) — never the
+  // generic casual-conversation fallback below.
+  if (matchFounderQuery(prompt)) return null;
   if (PROJECT_SIGNAL.test(text) || PROJECT_RELATIVE_SIGNAL.test(text)) return null;
   if (SEARCH_SIGNAL.test(text)) return null;
   if (hasNamedEntityQuestion(prompt)) return null;

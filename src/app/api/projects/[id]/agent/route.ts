@@ -82,7 +82,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
           });
           if (prepared.rejected.length) { void recordAudit(user.id, id, "attachments.rejected", { count: prepared.rejected.length }); }
           const effectivePrompt = `${prompt}${prepared.context}`;
-          const result = await runAgentSession({ userId: user.id, projectId: id, prompt: effectivePrompt, mode, preference, signal: abortController.signal, images: prepared.images, onEvent: send });
+          const result = await runAgentSession({ userId: user.id, projectId: id, prompt: effectivePrompt, mode, preference, signal: abortController.signal, images: prepared.images, conversationId: conversation.id, onEvent: send });
           await db.insert(projectMessages).values({ userId: user.id, projectId: id, conversationId: conversation.id, role: "assistant", content: result.message || "Task completed.", mode, providerUsed: result.modelLabel, metadata: { changedPaths: result.changedPaths, fallbackFrom: result.fallbackFrom } });
           await db.update(projects).set({ status: result.changedPaths?.length ? "ready" : project.status, updatedAt: new Date() }).where(eq(projects.id, id));
           send({ type: "done", ok: result.ok, model: result.modelLabel, changedPaths: result.changedPaths });

@@ -196,6 +196,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
   const [agentEvents, setAgentEvents] = useState<AgentEvent[]>([]);
   const [streamingText, setStreamingText] = useState("");
   const [building, setBuilding] = useState(false);
+  const [founderProfile, setFounderProfile] = useState<{ name: string; role: string; photoUrl: string | null; linkedinUrl: string | null } | null>(null);
   // Preview latch: set ONLY when actual generation/build execution starts
   // (engine diff/build events, a done with changed paths, or the explicit
   // Run build button) — never by mode selection or ordinary messages.
@@ -494,6 +495,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     attachments.forEach((a) => { if (a.kind === "image") URL.revokeObjectURL(a.previewUrl); });
     setAttachments([]);
     setStreamingText("");
+    setFounderProfile(null);
     setAgentEvents([{ type: "status", message: `Starting ${sendMode.toUpperCase()} session...` }]);
     if (window.innerWidth <= 880) setMobileTab("chat");
     const localMessages: WorkspaceMessage[] = [{ id: `local-user-${Date.now()}`, role: "user", content: text, mode: sendMode, providerUsed: null, modelUsed: null, conversationId: activeConversationId, createdAt: new Date().toISOString() }];
@@ -542,6 +544,14 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               setStreamingText((current) => current + event.message);
             } else if ((event.type as string) === "done") {
               if (event.changedPaths?.length) setLastChangedPaths(event.changedPaths);
+            } else if (event.type === "founder_profile") {
+              const d = (event.data || {}) as Record<string, unknown>;
+              setFounderProfile({
+                name: typeof d.name === "string" ? d.name : "Founder",
+                role: typeof d.role === "string" ? d.role : "",
+                photoUrl: typeof d.photoUrl === "string" ? d.photoUrl : null,
+                linkedinUrl: typeof d.linkedinUrl === "string" ? d.linkedinUrl : null,
+              });
             } else if (["status", "model", "tool", "diff", "build", "fallback", "error", "plan"].includes(event.type)) {
               if (event.type === "error") sawError = true;
               setAgentEvents((current) => [...current.slice(-14), event]);
@@ -614,6 +624,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     setActiveConversationId(data.conversation.id);
     setAgentEvents([]);
     setStreamingText("");
+    setFounderProfile(null);
     if (window.innerWidth <= 880) setMobileTab("chat");
     notify("New conversation started — previous chats stay in the sidebar");
   }
@@ -682,7 +693,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
     if (tab !== "chat") setRightTab(tab);
   }
 
-  const activityEvents = agentEvents.filter((e) => e.type !== "final" && e.type !== "delta");
+  const activityEvents = agentEvents.filter((e) => e.type !== "final" && e.type !== "delta" && e.type !== "founder_profile");
   const lastActivity = activityEvents[activityEvents.length - 1];
 
   const fileGroups = new Map<string, WorkspaceFile[]>();
@@ -775,7 +786,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           <div className="ws-nav-label mt-3">Chats · this project</div>
           {filteredConversations.map((c) => (
             <div key={c.id} className={`ws-nav-row ${c.id === activeConversationId ? "active" : ""}`}>
-              <button onClick={() => { setActiveConversationId(c.id); setUsageRefresh((v) => v + 1); setAgentEvents([]); setStreamingText(""); if (window.innerWidth <= 880) setMobileTab("chat"); setDrawerOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+              <button onClick={() => { setActiveConversationId(c.id); setUsageRefresh((v) => v + 1); setAgentEvents([]); setStreamingText(""); setFounderProfile(null); if (window.innerWidth <= 880) setMobileTab("chat"); setDrawerOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 text-left">
                 <MessageSquare size={13} className="shrink-0" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[12px] font-semibold">{c.title}</span>
@@ -906,6 +917,25 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
             </div>
           )}
         </div>
+
+        {founderProfile && (
+          <div className="mx-auto flex w-full items-center gap-3 px-3.5 pb-1 pt-2.5" style={{ maxWidth: 780 }} role="note" aria-label="About the founder">
+            <div className="flex min-w-0 flex-1 items-center gap-3 rounded-2xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+              {founderProfile.photoUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element -- owner-configured founder photo URL
+                <img src={founderProfile.photoUrl} alt={founderProfile.name} className="h-11 w-11 shrink-0 rounded-full object-cover" />
+              ) : (
+                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[13px] font-extrabold" style={{ background: "var(--brand-soft)", color: "var(--brand)" }} aria-hidden="true">{founderProfile.name.split(" ").map((w) => w[0]).slice(0, 2).join("")}</span>
+              )}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[13px] font-bold" style={{ color: "var(--ink)" }}>{founderProfile.name}</span>
+                <span className="block truncate text-[11px] nx-muted">{founderProfile.role}</span>
+              </span>
+              {founderProfile.linkedinUrl && <a href={founderProfile.linkedinUrl} target="_blank" rel="noreferrer" className="nx-button sm shrink-0"><ExternalLink size={12} /> LinkedIn</a>}
+              <button className="shrink-0 nx-muted" onClick={() => setFounderProfile(null)} aria-label="Dismiss founder profile"><X size={14} /></button>
+            </div>
+          </div>
+        )}
 
         <div className="ws-chat-composer">
           <div className="flex items-center gap-1" role="tablist" aria-label="Agent mode">

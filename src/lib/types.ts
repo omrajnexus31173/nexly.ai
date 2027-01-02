@@ -23,7 +23,7 @@ export type PlanStep = {
 };
 
 export type AgentEvent = {
-  type: "status" | "model" | "tool" | "diff" | "build" | "fallback" | "error" | "final" | "plan" | "delta";
+  type: "status" | "model" | "tool" | "diff" | "build" | "fallback" | "error" | "final" | "plan" | "delta" | "founder_profile";
   message: string;
   data?: Record<string, unknown>;
 };
