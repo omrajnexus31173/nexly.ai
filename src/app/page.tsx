@@ -126,6 +126,6 @@ export default async function HomePage() {
         </div>
       </section>
     </main>
-    <footer className="border-t py-6" style={{ borderColor: "var(--border)" }}><div className="nx-container flex flex-wrap items-center justify-between gap-4 text-[12px] nx-muted"><span>© 2026 NEXLY.AI · Build Anything. Just Describe It.</span><span>Powered by official third-party AI APIs and your connected GitHub / Vercel accounts.</span></div></footer>
+    <footer className="border-t py-6" style={{ borderColor: "var(--border)" }}><div className="nx-container flex flex-wrap items-center justify-between gap-4 text-[12px] nx-muted"><span>© 2026 NEXLY.AI · Build Anything. Just Describe It.</span><span className="flex flex-wrap items-center gap-4"><Link href="/privacy" style={{ color: "inherit" }}>Privacy Policy</Link><Link href="/terms" style={{ color: "inherit" }}>Terms of Service</Link><a href="https://github.com/omrajnexus31173/nexly.ai/issues" target="_blank" rel="noreferrer" style={{ color: "inherit" }}>Feedback</a></span><span>Powered by official third-party AI APIs and your connected GitHub / Vercel accounts.</span></div></footer>
   </div>;
 }
