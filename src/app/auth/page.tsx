@@ -16,7 +16,11 @@ function AuthContent() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [inviteCode, setInviteCode] = useState(() => (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") || "" : ""));
+  // Deterministic initial "" (server + first client render identical);
+  // the ?invite= param is applied in an effect — reading window.location
+  // in the initializer mismatched server HTML (hydration #418).
+  const [inviteCode, setInviteCode] = useState("");
+  useEffect(() => { const code = searchParams.get("invite"); if (code) setInviteCode(code); }, [searchParams]);
   const [betaEnabled, setBetaEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { formatCents, type UsageSummary } from "@/lib/usage-summary";
+import { formatNumberDeterministic } from "./DateText";
 
 const STATE_COLORS: Record<UsageSummary["state"], string> = {
   normal: "#10b981",
@@ -162,8 +163,8 @@ export function UsageRing({ refreshToken = 0 }: { refreshToken?: number }) {
               )}
             </>
           )}
-          <div className="usage-ring-row usage-ring-sub"><span>Billable requests</span><strong>{summary.requestCount.toLocaleString()}</strong></div>
-          <div className="usage-ring-row usage-ring-sub"><span>Tokens (in / out)</span><strong>{summary.inputTokens.toLocaleString()} / {summary.outputTokens.toLocaleString()}</strong></div>
+          <div className="usage-ring-row usage-ring-sub"><span>Billable requests</span><strong>{formatNumberDeterministic(summary.requestCount)}</strong></div>
+          <div className="usage-ring-row usage-ring-sub"><span>Tokens (in / out)</span><strong>{formatNumberDeterministic(summary.inputTokens)} / {formatNumberDeterministic(summary.outputTokens)}</strong></div>
           <div className="usage-ring-row usage-ring-sub"><span>Resets</span><strong>{resetLabel(summary.periodEnd)}</strong></div>
           <Link href="/settings" className="usage-ring-link" onClick={() => setOpen(false)}>Manage budget in Settings</Link>
         </div>

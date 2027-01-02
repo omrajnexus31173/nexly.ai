@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { CheckCircle2, Clock3, GitBranch, History, MessageSquarePlus, Plus, RefreshCw, Rocket, RotateCcw, Upload, X } from "lucide-react";
 import { FEEDBACK_CATEGORIES, FEEDBACK_CATEGORY_LABELS, FEEDBACK_MAX_MESSAGE_CHARS, FEEDBACK_MAX_EXCERPT_CHARS } from "@/lib/feedback";
+import { ClientDate } from "./DateText";
 
 export type WorkspaceProject = {
   id: string;
@@ -184,7 +185,7 @@ export function CheckpointsModal({ project, checkpoints, onClose, onRefresh, not
   return <div className="nx-modal-backdrop" onClick={onClose}><div className="nx-modal max-w-[520px]" onClick={(e) => e.stopPropagation()}>
     <div className="mb-4 flex items-center justify-between"><div className="flex items-center gap-2"><History size={18} style={{ color: "var(--brand)" }} /><h2 className="text-lg font-bold">Checkpoints & recovery</h2></div><button onClick={onClose} className="nx-button sm ghost"><X size={16} /></button></div>
     <div className="flex gap-2"><input className="nx-input" placeholder="Checkpoint label (e.g. before redesign)" value={label} onChange={(e) => setLabel(e.target.value)} /><button className="nx-button primary sm" disabled={busy} onClick={create}>Save checkpoint</button></div>
-    <div className="mt-4 max-h-80 space-y-2 overflow-y-auto">{checkpoints.map((cp) => <div key={cp.id} className="flex items-center justify-between gap-2 rounded-xl border p-3" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><div><div className="text-[12.5px] font-bold">{cp.label}</div><div className="nx-muted mt-0.5 flex items-center gap-2 text-[11px]"><Clock3 size={11} /> {new Date(cp.createdAt).toLocaleString()} · {cp.fileCount.length} files · {cp.buildStatus}</div></div><button className="nx-button sm" disabled={busy} onClick={() => restore(cp.id, cp.label)}><RotateCcw size={12} /> Restore</button></div>)}{!checkpoints.length && <div className="nx-muted py-8 text-center text-[12.5px]">No checkpoints saved yet. Create one before major edits.</div>}</div>
+    <div className="mt-4 max-h-80 space-y-2 overflow-y-auto">{checkpoints.map((cp) => <div key={cp.id} className="flex items-center justify-between gap-2 rounded-xl border p-3" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><div><div className="text-[12.5px] font-bold">{cp.label}</div><div className="nx-muted mt-0.5 flex items-center gap-2 text-[11px]"><Clock3 size={11} /> <ClientDate value={cp.createdAt} variant="datetime" /> · {cp.fileCount.length} files · {cp.buildStatus}</div></div><button className="nx-button sm" disabled={busy} onClick={() => restore(cp.id, cp.label)}><RotateCcw size={12} /> Restore</button></div>)}{!checkpoints.length && <div className="nx-muted py-8 text-center text-[12.5px]">No checkpoints saved yet. Create one before major edits.</div>}</div>
   </div></div>;
 }
 
