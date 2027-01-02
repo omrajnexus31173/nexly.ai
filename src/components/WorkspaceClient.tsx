@@ -822,8 +822,8 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
       <section className="ws-center ws-chat-panel">
         <div className="ws-chat-head">
           <div className="min-w-0">
-            <div className="truncate text-[13px] font-bold">{activeConversation?.title || bundle.project.name}</div>
-            <div className="truncate text-[10.5px] nx-muted">{mode === "plan" ? "Plan — nothing is changed yet" : mode === "build" ? "Build — creates and fixes your app" : "Chat — answers only, nothing changes"}</div>
+            <div className="truncate text-[13.5px] font-semibold tracking-[-0.01em]">{activeConversation?.title || bundle.project.name}</div>
+            <div className="truncate text-[11.5px] nx-muted">{mode === "plan" ? "Plan — nothing is changed yet" : mode === "build" ? "Build — creates and fixes your app" : "Chat — answers only, nothing changes"}</div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <button className="nx-button sm ghost" onClick={() => setRulesOpen((v) => !v)} aria-expanded={rulesOpen} style={rulesOpen ? { background: "var(--brand-soft)", color: "var(--brand)" } : undefined}>Rules{activeInstructions ? ` (${activeInstructions})` : ""}</button>
@@ -876,19 +876,19 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
 
         <div ref={chatScrollRef} className="ws-chat-scroll">
           {!visibleMessages.length && !agentBusy && (
-            <div className="mx-auto mt-10 max-w-md text-center">
-              <Sparkles size={26} className="mx-auto" style={{ color: "var(--brand)" }} />
-              <h3 className="mt-3 text-[15px] font-bold">What do you want to build?</h3>
+            <div className="mx-auto mt-14 max-w-md text-center">
+              <span className="mx-auto grid h-12 w-12 place-items-center rounded-2xl" style={{ background: "var(--brand-soft)", color: "var(--brand)", boxShadow: "inset 0 0 0 1px color-mix(in srgb, var(--brand) 22%, transparent)" }}><Sparkles size={22} /></span>
+              <h3 className="mt-4 text-[17px] font-bold tracking-[-0.01em]">What do you want to build?</h3>
               <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                {quickPrompts.map((qp) => <button key={qp} onClick={() => sendAgent(qp)} className="rounded-full border px-2.5 py-1 text-[11px] font-semibold transition hover:border-[var(--brand)]" style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--ink)" }}>{qp}</button>)}
+                {quickPrompts.map((qp) => <button key={qp} onClick={() => sendAgent(qp)} className="ws-quick-prompt rounded-full px-3 py-1.5 text-[11.5px] font-semibold">{qp}</button>)}
               </div>
             </div>
           )}
           {visibleMessages.map((message) => (
             <div key={message.id} className={`ws-chat-bubble ${message.role === "user" ? "user" : ""}`}>
-              <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] font-bold nx-muted">
-                <span>{message.role === "user" ? "YOU" : message.providerUsed ? message.providerUsed.toUpperCase() : "NEXLY"}</span>
-                {message.mode && <span className="uppercase">{message.mode}</span>}
+              <div className="ws-msg-label mb-1.5 flex items-center justify-between gap-2">
+                <span className="ws-msg-author">{message.role === "user" ? "YOU" : message.providerUsed ? message.providerUsed.toUpperCase() : "NEXLY"}</span>
+                {message.mode && <span className="ws-msg-mode uppercase">{message.mode}</span>}
               </div>
               {message.role === "user"
                 ? <div className="whitespace-pre-wrap break-words">{message.content}</div>
@@ -897,7 +897,7 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
           ))}
           {streamingText && (
             <div className="ws-chat-bubble">
-              <div className="mb-1 text-[10.5px] font-bold nx-muted">NEXLY</div>
+              <div className="ws-msg-label mb-1.5"><span className="ws-msg-author">NEXLY</span></div>
               <div><MarkdownMessage text={streamingText} streaming /><span className="stream-cursor" aria-hidden="true" /></div>
             </div>
           )}
@@ -927,10 +927,10 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
 
         {founderProfile && (
           <div className="mx-auto flex w-full items-center gap-3 px-3.5 pb-1 pt-2.5" style={{ maxWidth: 780 }} role="note" aria-label="About the founder">
-            <div className="flex min-w-0 flex-1 items-center gap-3 rounded-2xl border px-3.5 py-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+            <div className="flex min-w-0 flex-1 items-center gap-3 rounded-2xl border px-3.5 py-2.5" style={{ borderColor: "color-mix(in srgb, var(--brand) 22%, var(--border))", background: "linear-gradient(135deg, color-mix(in srgb, var(--brand) 9%, var(--surface-2)), var(--surface-2))", boxShadow: "var(--shadow-sm)" }}>
               {founderProfile.photoUrl && !founderPhotoBroken ? (
                 // eslint-disable-next-line @next/next/no-img-element -- owner-configured founder photo URL
-                <img src={founderProfile.photoUrl} alt={founderProfile.name} className="h-11 w-11 shrink-0 rounded-full object-cover" onError={() => setFounderPhotoBroken(true)} />
+                <img src={founderProfile.photoUrl} alt={founderProfile.name} className="h-11 w-11 shrink-0 rounded-full object-cover" style={{ boxShadow: "0 0 0 2px var(--surface), 0 0 0 3.5px color-mix(in srgb, var(--brand) 45%, transparent)" }} onError={() => setFounderPhotoBroken(true)} />
               ) : (
                 <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[13px] font-extrabold" style={{ background: "var(--brand-soft)", color: "var(--brand)" }} aria-hidden="true">{founderProfile.name.split(" ").map((w) => w[0]).slice(0, 2).join("")}</span>
               )}
@@ -945,9 +945,9 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
         )}
 
         <div className="ws-chat-composer">
-          <div className="flex items-center gap-1" role="tablist" aria-label="Agent mode">
+          <div className="ws-mode-tabs" role="tablist" aria-label="Agent mode">
             {(["chat", "plan", "build"] as OperatingMode[]).map((item) => (
-              <button key={item} onClick={() => setMode(item)} aria-pressed={mode === item} className="rounded-lg px-2.5 py-1.5 text-[10.5px] font-bold uppercase tracking-wide transition" style={{ background: mode === item ? "var(--brand)" : "var(--surface)", color: mode === item ? "#fff" : "var(--muted)", border: `1px solid ${mode === item ? "var(--brand)" : "var(--border)"}` }}>{item}</button>
+              <button key={item} onClick={() => setMode(item)} aria-pressed={mode === item} className={`ws-mode-tab ${mode === item ? "active" : ""}`}>{item}</button>
             ))}
           </div>
           {attachments.length > 0 && (
@@ -970,21 +970,21 @@ export function WorkspaceClient({ initialBundle, allProjects: initialProjects, c
               )}
             </div>
           )}
-          <div className="flex items-end gap-2">
+          <div className="ws-composer-box">
             <input ref={fileInputRef} type="file" multiple accept=".txt,.md,.json,.csv,.html,.js,.ts,.tsx,.css,.pdf,image/png,image/jpeg,image/webp,image/gif" className="hidden" onChange={(e) => { handleComposerFiles(e.target.files); e.target.value = ""; }} aria-label="Attach files" />
-            <button className="nx-button sm" style={{ padding: "9px 10px" }} disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Attach images (PNG/JPG/WEBP/GIF), PDFs, or text files" aria-label="Attach files"><Paperclip size={15} /></button>
-            <textarea className="nx-input nx-textarea" style={{ minHeight: 56, maxHeight: 130, padding: 10, fontSize: 12.5 }} placeholder={mode === "plan" ? "Describe your plan…" : mode === "build" ? "Describe what to change…" : "Ask a question…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} onDragOver={onComposerDragOver} onDrop={onComposerDrop} onPaste={onComposerPaste} aria-label="Message NEXLY" />
-            {agentBusy
-              ? <button className="nx-button danger" style={{ padding: "10px 12px" }} onClick={stopAgent} title="Stop generation" aria-label="Stop generation"><Square size={15} /></button>
-              : <button className="nx-button primary" style={{ padding: "10px 16px" }} disabled={!prompt.trim()} onClick={() => sendAgent()} title={mode === "build" ? "Build your app" : "Send prompt"} aria-label={mode === "build" ? "Build" : "Send prompt"}>{mode === "build" ? <><Zap size={15} /> Build</> : <Send size={15} />}</button>}
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-[10.5px] nx-muted">
-            <label className="flex items-center gap-1.5">Model
-              <select className="rounded-lg border px-2 py-1 text-[11.5px] font-semibold" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--ink)" }} value={preference} onChange={(e) => setPreference(e.target.value)} aria-label="Model preference">
+            <textarea className="ws-composer-input" placeholder={mode === "plan" ? "Describe your plan…" : mode === "build" ? "Describe what to change…" : "Ask a question…"} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgent(); } }} onDragOver={onComposerDragOver} onDrop={onComposerDrop} onPaste={onComposerPaste} aria-label="Message NEXLY" />
+            <div className="ws-composer-foot">
+              <button className="ws-composer-attach" disabled={agentBusy} onClick={() => fileInputRef.current?.click()} title="Attach images (PNG/JPG/WEBP/GIF), PDFs, or text files" aria-label="Attach files"><Paperclip size={16} /></button>
+              <label className="ws-composer-model">Model
+                <select className="rounded-lg border px-2 py-1 text-[11.5px] font-semibold" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--ink)" }} value={preference} onChange={(e) => setPreference(e.target.value)} aria-label="Model preference">
                 <option value="auto">Auto</option><option value="local">Free · built-in</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="deepseek">DeepSeek</option>
               </select>
-            </label>
-            <span className="ml-auto hidden sm:inline">Shift+Enter for a new line</span>
+              </label>
+              <span className="ws-composer-hint hidden sm:inline">Shift+Enter for a new line</span>
+              {agentBusy
+                ? <button className="ws-composer-send ws-composer-stop" onClick={stopAgent} title="Stop generation" aria-label="Stop generation"><Square size={15} /></button>
+                : <button className="ws-composer-send" disabled={!prompt.trim()} onClick={() => sendAgent()} title={mode === "build" ? "Build your app" : "Send prompt"} aria-label={mode === "build" ? "Build" : "Send prompt"}>{mode === "build" ? <><Zap size={15} /> Build</> : <Send size={16} />}</button>}
+            </div>
           </div>
         </div>
       </section>
