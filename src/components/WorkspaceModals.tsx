@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { CheckCircle2, Clock3, GitBranch, History, Plus, RefreshCw, Rocket, RotateCcw, Upload, X } from "lucide-react";
+import { CheckCircle2, Clock3, GitBranch, History, MessageSquarePlus, Plus, RefreshCw, Rocket, RotateCcw, Upload, X } from "lucide-react";
+import { FEEDBACK_CATEGORIES, FEEDBACK_CATEGORY_LABELS, FEEDBACK_MAX_MESSAGE_CHARS, FEEDBACK_MAX_EXCERPT_CHARS } from "@/lib/feedback";
 
 export type WorkspaceProject = {
   id: string;
@@ -184,5 +185,72 @@ export function CheckpointsModal({ project, checkpoints, onClose, onRefresh, not
     <div className="mb-4 flex items-center justify-between"><div className="flex items-center gap-2"><History size={18} style={{ color: "var(--brand)" }} /><h2 className="text-lg font-bold">Checkpoints & recovery</h2></div><button onClick={onClose} className="nx-button sm ghost"><X size={16} /></button></div>
     <div className="flex gap-2"><input className="nx-input" placeholder="Checkpoint label (e.g. before redesign)" value={label} onChange={(e) => setLabel(e.target.value)} /><button className="nx-button primary sm" disabled={busy} onClick={create}>Save checkpoint</button></div>
     <div className="mt-4 max-h-80 space-y-2 overflow-y-auto">{checkpoints.map((cp) => <div key={cp.id} className="flex items-center justify-between gap-2 rounded-xl border p-3" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}><div><div className="text-[12.5px] font-bold">{cp.label}</div><div className="nx-muted mt-0.5 flex items-center gap-2 text-[11px]"><Clock3 size={11} /> {new Date(cp.createdAt).toLocaleString()} · {cp.fileCount.length} files · {cp.buildStatus}</div></div><button className="nx-button sm" disabled={busy} onClick={() => restore(cp.id, cp.label)}><RotateCcw size={12} /> Restore</button></div>)}{!checkpoints.length && <div className="nx-muted py-8 text-center text-[12.5px]">No checkpoints saved yet. Create one before major edits.</div>}</div>
+  </div></div>;
+}
+
+
+
+/**
+ * Private in-app feedback. What is sent — and only this:
+ * - the category and the message text typed in this form;
+ * - an excerpt ONLY when the user ticks the explicit consent box.
+ * No conversation content, documents, or API keys are attached
+ * automatically, and nothing is posted publicly.
+ */
+export function FeedbackModal({ onClose, notify }: { onClose: () => void; notify: (message: string, isError?: boolean) => void }) {
+  const [category, setCategory] = useState<string>("general");
+  const [message, setMessage] = useState("");
+  const [includeExcerpt, setIncludeExcerpt] = useState(false);
+  const [excerpt, setExcerpt] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit() {
+    if (!message.trim()) { notify("Please describe your feedback first.", true); return; }
+    setBusy(true);
+    try {
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          category,
+          message: message.trim(),
+          consent: includeExcerpt,
+          ...(includeExcerpt && excerpt.trim() ? { excerpt: excerpt.trim() } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not send feedback");
+      notify("Feedback sent — thank you. It goes privately to the NEXLY owner.");
+      onClose();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Could not send feedback", true);
+    } finally { setBusy(false); }
+  }
+
+  return <div className="nx-modal-backdrop" onClick={onClose}><div className="nx-modal" onClick={(e) => e.stopPropagation()}>
+    <div className="mb-4 flex items-center justify-between"><div className="flex items-center gap-2"><MessageSquarePlus size={19} style={{ color: "var(--brand)" }} /><h2 className="text-lg font-bold">Send feedback</h2></div><button onClick={onClose} className="nx-button sm ghost"><X size={16} /></button></div>
+    <p className="nx-muted text-[12.5px] leading-relaxed">Feedback goes privately to the NEXLY owner — it is not posted publicly. We store only the category and the message you type below. We do <strong>not</strong> attach your conversations, documents, or API keys.</p>
+    <div className="mt-4 space-y-4">
+      <div><label className="nx-label">Category</label>
+        <select className="nx-input" value={category} onChange={(e) => setCategory(e.target.value)}>
+          {FEEDBACK_CATEGORIES.map((c) => <option key={c} value={c}>{FEEDBACK_CATEGORY_LABELS[c]}</option>)}
+        </select>
+      </div>
+      <div><label className="nx-label">Your feedback</label>
+        <textarea className="nx-input" rows={5} maxLength={FEEDBACK_MAX_MESSAGE_CHARS} value={message} onChange={(e) => setMessage(e.target.value)} placeholder="What happened? What did you expect? Which model, and was it a text, image, or PDF question?" />
+        <p className="nx-muted mt-1 text-[11px]">{message.length}/{FEEDBACK_MAX_MESSAGE_CHARS} characters. Please don’t paste API keys or other people’s private data.</p>
+      </div>
+      <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 text-[12px]" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+        <input type="checkbox" className="mt-0.5" checked={includeExcerpt} onChange={(e) => setIncludeExcerpt(e.target.checked)} />
+        <span><strong>Optional:</strong> I give explicit consent to include the short excerpt below so the owner can reproduce the issue. Without this tick, no conversation text is sent.</span>
+      </label>
+      {includeExcerpt && <div><label className="nx-label">Conversation excerpt (optional, max {FEEDBACK_MAX_EXCERPT_CHARS} characters)</label>
+        <textarea className="nx-input" rows={3} maxLength={FEEDBACK_MAX_EXCERPT_CHARS} value={excerpt} onChange={(e) => setExcerpt(e.target.value)} placeholder="Paste only the short part needed to reproduce the problem (remove anything sensitive first)" />
+      </div>}
+      <div className="flex justify-end gap-2">
+        <button className="nx-button sm ghost" onClick={onClose} disabled={busy}>Cancel</button>
+        <button className="nx-button primary sm" onClick={submit} disabled={busy || !message.trim()}>{busy ? "Sending…" : "Send feedback privately"}</button>
+      </div>
+    </div>
   </div></div>;
 }
